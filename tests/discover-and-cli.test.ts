@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -82,6 +83,10 @@ type MockCliRtkOptions = {
   readonly hasLlmProxy?: boolean | undefined;
   readonly gainExitCode?: number | undefined;
   readonly recallExitCode?: number | undefined;
+  readonly recallBytes?: number | undefined;
+  readonly recallSignal?: string | undefined;
+  readonly recallGateFile?: string | undefined;
+  readonly rewriteDenyEmpty?: boolean | undefined;
   readonly probeLogPath?: string | undefined;
 };
 
@@ -96,10 +101,14 @@ async function writeMockRtk(dir: string, options: MockCliRtkOptions = {}): Promi
     hasLlmProxy: options.hasLlmProxy ?? false,
     gainExitCode: options.gainExitCode ?? 0,
     recallExitCode: options.recallExitCode ?? 0,
+    recallBytes: options.recallBytes ?? 0,
+    recallSignal: options.recallSignal ?? '',
+    recallGateFile: options.recallGateFile ?? '',
+    rewriteDenyEmpty: options.rewriteDenyEmpty ?? false,
     probeLogPath: options.probeLogPath ?? '',
   });
   const script = `#!${process.execPath}
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 const cfg = ${cfgJson};
 const args = process.argv.slice(2);
 if (cfg.probeLogPath) appendFileSync(cfg.probeLogPath, JSON.stringify(args) + '\\n');
@@ -128,6 +137,9 @@ if (args[0] === 'hook' && args[1] === 'antigravity') {
 }
 if (args[0] === 'rewrite') {
   const cmd = args[args.length - 1] ?? '';
+  if (cfg.rewriteDenyEmpty && cmd.includes('rm -rf /')) {
+    process.exit(2);
+  }
   if (cmd === 'git status' || cmd === 'cargo test' || cmd.startsWith('git log')) {
     process.stdout.write('rtk ' + cmd + '\\n');
     process.exit(0);
@@ -140,12 +152,34 @@ if (args[0] === 'gain') {
   process.exit(cfg.gainExitCode);
 }
 if (args[0] === 'recall') {
-  process.stdout.write('recalled:' + args.slice(1).join(' ') + '\\n');
-  if (cfg.recallExitCode !== 0) process.stderr.write('mock recall stderr\\n');
-  process.exit(cfg.recallExitCode);
+  if (cfg.recallSignal) {
+    process.kill(process.pid, cfg.recallSignal);
+  }
+  const finishRecall = () => {
+    if (cfg.recallExitCode !== 0) process.stderr.write('mock recall stderr\\n');
+    process.exit(cfg.recallExitCode);
+  };
+  if (cfg.recallGateFile) {
+    process.stdout.write('CHUNK1\\n');
+    const deadline = Date.now() + 3000;
+    while (!existsSync(cfg.recallGateFile) && Date.now() < deadline) {
+      Bun.sleepSync(15);
+    }
+    if (!existsSync(cfg.recallGateFile)) {
+      process.stderr.write('gate timeout\\n');
+      process.exit(2);
+    }
+    process.stdout.write('CHUNK2\\n', finishRecall);
+  } else if (cfg.recallBytes > 0) {
+    process.stdout.write(Buffer.alloc(cfg.recallBytes, 0x78), finishRecall);
+  } else {
+    process.stdout.write('recalled:' + args.slice(1).join(' ') + '\\n', finishRecall);
+  }
+} else if (args[0] === 'llm-proxy' && args[1] === 'start') {
+  process.exit(1);
+} else {
+  process.exit(0);
 }
-if (args[0] === 'llm-proxy' && args[1] === 'start') process.exit(1);
-process.exit(0);
 `;
   await writeFile(binPath, script, 'utf8');
   await chmod(binPath, 0o755);
@@ -164,10 +198,12 @@ function makeEnv(home: string, dataDir: string, extra: Record<string, string | u
 async function runCliProcess(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
+  maxBuffer = 16 * 1024 * 1024,
 ): Promise<{ readonly exitCode: number | null; readonly stdout: string; readonly stderr: string }> {
   const res = await execSubprocess(nodeExecutable, [cliBundlePath, ...args], {
     env,
     timeoutMs: 8_000,
+    maxBuffer,
   });
   return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
 }
@@ -283,6 +319,8 @@ describe('transcript discovery scanner', () => {
     expect(isAlreadyRtkCommand('rtk git status')).toBe(true);
     expect(isAlreadyRtkCommand('  rtk cargo test')).toBe(true);
     expect(isAlreadyRtkCommand('export PATH="${PATH:+$PATH:}"\'/opt/rtk/bin\'; rtk git status')).toBe(true);
+    expect(isAlreadyRtkCommand('export PATH=\'/opt/rtk/bin\'"${PATH:+:$PATH}"; rtk git status')).toBe(true);
+    expect(isAlreadyRtkCommand('export PATH=\'/tmp/a\'\\\'\'b;c\'"${PATH:+:$PATH}"; rtk git status')).toBe(true);
     expect(isAlreadyRtkCommand('export PATH=/usr/local/bin;rtk ls')).toBe(true);
     expect(isAlreadyRtkCommand('git status')).toBe(false);
     expect(isAlreadyRtkCommand('rtk')).toBe(false);
@@ -497,6 +535,19 @@ describe('companion CLI e2e via node cli.mjs', () => {
     expect(denyRes.exitCode).toBe(0);
     expect(denyRes.stdout.trim()).toBe('deny: Denied by mock RTK rule');
 
+    const fallbackDenyDir = path.join(home, 'fallback-deny-bin');
+    await writeMockRtk(fallbackDenyDir, {
+      hasAntigravity: false,
+      hasRewrite: true,
+      rewriteDenyEmpty: true,
+    });
+    const fallbackDenyRes = await runCliProcess(
+      ['check', 'rm -rf /'],
+      makeEnv(home, path.join(home, 'data-fallback-deny'), { PATH: fallbackDenyDir }),
+    );
+    expect(fallbackDenyRes.exitCode).toBe(0);
+    expect(fallbackDenyRes.stdout.trim()).toBe('deny: Blocked by RTK permission rule');
+
     const emptyCheck = await runCliProcess(['check', '   '], env);
     expect(emptyCheck.exitCode).toBe(1);
 
@@ -535,6 +586,71 @@ describe('companion CLI e2e via node cli.mjs', () => {
     expect(missingGain.exitCode).toBe(1);
     const missingRecall = await runCli(['recall', 'abc123'], makeEnv(home, dataDir), 'win32');
     expect(missingRecall.exitCode).toBe(1);
+
+    const largeBytes = 2_500_000;
+    const largeBinDir = path.join(home, 'large-recall-bin');
+    await writeMockRtk(largeBinDir, { recallBytes: largeBytes });
+    const largeEnv = makeEnv(home, path.join(home, 'data-large'), { PATH: largeBinDir });
+
+    const largeCliProc = await runCliProcess(['recall', 'large-hash'], largeEnv);
+    expect(largeCliProc.exitCode).toBe(0);
+    expect(largeCliProc.stderr).toBe('');
+    expect(largeCliProc.stdout.length).toBe(largeBytes);
+
+    const largeCliDirect = await runCli(['recall', 'large-hash'], largeEnv, 'linux');
+    expect(largeCliDirect.exitCode).toBe(0);
+    expect(largeCliDirect.stderr).toBe('');
+    expect(largeCliDirect.stdout.length).toBe(largeBytes);
+
+    const sigBinDir = path.join(home, 'sig-recall-bin');
+    await writeMockRtk(sigBinDir, { recallSignal: 'SIGTERM' });
+    const sigEnv = makeEnv(home, path.join(home, 'data-sig'), { PATH: sigBinDir });
+    const sigProc = await runCliProcess(['recall', 'sig-hash'], sigEnv);
+    expect(sigProc.exitCode).toBe(1);
+    expect(sigProc.stderr).toContain('terminated by signal SIGTERM');
+    const sigDirect = await runCli(['recall', 'sig-hash'], sigEnv, 'linux');
+    expect(sigDirect.exitCode).toBe(1);
+    expect(sigDirect.stderr).toContain('terminated by signal SIGTERM');
+  });
+
+  test('recall streams output incrementally via inherited stdio before child exits', async () => {
+    const home = await makeTempDir();
+    const gateFile = path.join(home, 'stream-gate');
+    const streamBinDir = path.join(home, 'stream-bin');
+    await writeMockRtk(streamBinDir, { recallGateFile: gateFile });
+    const env = makeEnv(home, path.join(home, 'data-stream'), { PATH: streamBinDir });
+
+    const outcome = await new Promise<{
+      readonly code: number | null;
+      readonly stdout: string;
+      readonly stderr: string;
+      readonly gateOpened: boolean;
+    }>((resolve, reject) => {
+      const child = spawn(nodeExecutable, [cliBundlePath, 'recall', 'stream-hash'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let gateOpened = false;
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        if (!gateOpened && stdout.includes('CHUNK1\n')) {
+          gateOpened = true;
+          void writeFile(gateFile, 'ok', 'utf8');
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr, gateOpened }));
+    });
+
+    expect(outcome.gateOpened).toBe(true);
+    expect(outcome.code).toBe(0);
+    expect(outcome.stderr).toBe('');
+    expect(outcome.stdout).toBe('CHUNK1\nCHUNK2\n');
   });
 
   test('discover subcommand parses flags, scans transcripts, and rejects invalid arguments or unusable rtk', async () => {

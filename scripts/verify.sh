@@ -50,11 +50,34 @@ ts_lib=$(
 )
 shopt -u nullglob
 
-echo "[2/8] Build ESM bundles"
-./scripts/build.sh
-for bundle in dist/hook.mjs dist/cli.mjs; do
-  if [[ ! -s "$bundle" ]]; then
-    echo "missing or empty bundle: $bundle" >&2
+echo "[2/8] Verify ESM bundles match src"
+./scripts/build.sh "$scratch/dist"
+if [[ -L dist || ! -d dist ]]; then
+  echo "missing or symlinked committed dist directory (run ./scripts/build.sh)" >&2
+  exit 1
+fi
+shopt -s nullglob dotglob
+for existing in dist/*; do
+  base=$(basename "$existing")
+  if [[ "$base" != "hook.mjs" && "$base" != "cli.mjs" ]]; then
+    echo "unexpected artifact in dist/: $existing (run ./scripts/build.sh)" >&2
+    exit 1
+  fi
+done
+shopt -u nullglob dotglob
+for entry in hook cli; do
+  bundle="dist/${entry}.mjs"
+  fresh="$scratch/dist/${entry}.mjs"
+  if [[ -L "$bundle" || ! -f "$bundle" || ! -s "$bundle" ]]; then
+    echo "missing, symlinked, or empty committed bundle: $bundle (run ./scripts/build.sh)" >&2
+    exit 1
+  fi
+  if [[ ! -f "$fresh" || ! -s "$fresh" ]]; then
+    echo "missing or empty fresh bundle: $fresh" >&2
+    exit 1
+  fi
+  if ! cmp -s "$bundle" "$fresh"; then
+    echo "stale bundle: $bundle does not match src (run ./scripts/build.sh)" >&2
     exit 1
   fi
 done

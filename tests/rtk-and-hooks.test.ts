@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -431,7 +431,7 @@ describe('GUI-safe rtk binary resolution', () => {
     expect(res.resolved).toEqual({ bin: execBin, source: 'PATH', onPath: true });
   });
 
-  test('enforces precedence PATH > RTK_BIN > config.rtk_bin > fallback and rejects invalid overrides', async () => {
+  test('enforces precedence RTK_BIN > config.rtk_bin > PATH > fallback and rejects invalid overrides', async () => {
     const home = await makeTempDir();
     const pathDir = path.join(home, 'path-bin');
     const envBinDir = path.join(home, 'env-bin');
@@ -445,35 +445,65 @@ describe('GUI-safe rtk binary resolution', () => {
 
     const cfgWithBin: AgyRtkConfig = { ...DEFAULT_CONFIG, rtk_bin: cfgBin };
 
-    const winPath = resolveRtkBinary(
+    const envBeatsPath = resolveRtkBinary(
       makeEnv(home, home, { PATH: pathDir, RTK_BIN: envBin }),
       cfgWithBin,
       'linux',
     );
+    expect(envBeatsPath.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: false });
+    expect(envBeatsPath.rejectedOverride).toBeNull();
+
+    const shadowedEnv = resolveRtkBinary(
+      makeEnv(home, home, { PATH: `${pathDir}:${envBinDir}`, RTK_BIN: envBin }),
+      cfgWithBin,
+      'linux',
+    );
+    expect(shadowedEnv.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: false });
+    expect(shadowedEnv.rejectedOverride).toBeNull();
+
+    const onPathEnv = resolveRtkBinary(
+      makeEnv(home, home, { PATH: `${envBinDir}/:${pathDir}`, RTK_BIN: envBin }),
+      cfgWithBin,
+      'linux',
+    );
+    expect(onPathEnv.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: true });
+    expect(onPathEnv.rejectedOverride).toBeNull();
+
+    const cfgBeatsPath = resolveRtkBinary(
+      makeEnv(home, home, { PATH: pathDir }),
+      cfgWithBin,
+      'linux',
+    );
+    expect(cfgBeatsPath.resolved).toEqual({ bin: cfgBin, source: 'config.rtk_bin', onPath: false });
+    expect(cfgBeatsPath.rejectedOverride).toBeNull();
+
+    const winPath = resolveRtkBinary(
+      makeEnv(home, home, { PATH: pathDir }),
+      DEFAULT_CONFIG,
+      'linux',
+    );
     expect(winPath.resolved).toEqual({ bin: pathBin, source: 'PATH', onPath: true });
-
-    const winEnv = resolveRtkBinary(
-      makeEnv(home, home, { PATH: `${envBinDir}/`, RTK_BIN: envBin }),
-      cfgWithBin,
-      'linux',
-    );
-    expect(winEnv.resolved).toEqual({ bin: envBin, source: 'PATH', onPath: true });
-
-    const offPathEnv = resolveRtkBinary(
-      makeEnv(home, home, { PATH: '/nonexistent-dir', RTK_BIN: envBin }),
-      cfgWithBin,
-      'linux',
-    );
-    expect(offPathEnv.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: false });
-    expect(offPathEnv.rejectedOverride).toBeNull();
-
-    const winCfg = resolveRtkBinary(makeEnv(home, home, { PATH: '' }), cfgWithBin, 'linux');
-    expect(winCfg.resolved).toEqual({ bin: cfgBin, source: 'config.rtk_bin', onPath: false });
-    expect(winCfg.rejectedOverride).toBeNull();
+    expect(winPath.rejectedOverride).toBeNull();
 
     const winFallback = resolveRtkBinary(makeEnv(home, home, { PATH: '' }), DEFAULT_CONFIG, 'linux');
     expect(winFallback.resolved).toEqual({ bin: cargoBin, source: 'fallback', onPath: false });
     expect(winFallback.rejectedOverride).toBeNull();
+
+    const invalidEnvFallsToCfg = resolveRtkBinary(
+      makeEnv(home, home, { PATH: pathDir, RTK_BIN: 'relative/rtk' }),
+      cfgWithBin,
+      'linux',
+    );
+    expect(invalidEnvFallsToCfg.rejectedOverride).toContain('RTK_BIN=relative/rtk ignored');
+    expect(invalidEnvFallsToCfg.resolved).toEqual({ bin: cfgBin, source: 'config.rtk_bin', onPath: false });
+
+    const invalidEnvFallsToPath = resolveRtkBinary(
+      makeEnv(home, home, { PATH: pathDir, RTK_BIN: 'relative/rtk' }),
+      DEFAULT_CONFIG,
+      'linux',
+    );
+    expect(invalidEnvFallsToPath.rejectedOverride).toContain('RTK_BIN=relative/rtk ignored');
+    expect(invalidEnvFallsToPath.resolved).toEqual({ bin: pathBin, source: 'PATH', onPath: true });
 
     const invalidOverride = resolveRtkBinary(
       makeEnv(home, home, { PATH: '', RTK_BIN: 'relative/rtk' }),
@@ -490,6 +520,22 @@ describe('GUI-safe rtk binary resolution', () => {
     );
     expect(wrongBasename.rejectedOverride).toContain('config.rtk_bin=');
     expect(wrongBasename.resolved).toEqual({ bin: cargoBin, source: 'fallback', onPath: false });
+
+    const symDir = path.join(home, 'sym-bin');
+    await mkdir(symDir, { recursive: true });
+    await symlink(envBin, path.join(symDir, 'rtk'));
+    const symlinkMatch = resolveRtkBinary(
+      makeEnv(home, home, { PATH: `${symDir}:${pathDir}`, RTK_BIN: envBin }),
+      DEFAULT_CONFIG,
+      'linux',
+    );
+    expect(symlinkMatch.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: true });
+    const symlinkShadowed = resolveRtkBinary(
+      makeEnv(home, home, { PATH: `${pathDir}:${symDir}`, RTK_BIN: envBin }),
+      DEFAULT_CONFIG,
+      'linux',
+    );
+    expect(symlinkShadowed.resolved).toEqual({ bin: envBin, source: 'RTK_BIN', onPath: false });
   });
 
   test('supports win32 PATH, PATHEXT, and %LOCALAPPDATA% fallback rules', async () => {
@@ -497,6 +543,8 @@ describe('GUI-safe rtk binary resolution', () => {
     const localApp = path.join(home, 'LocalAppData');
     const cargoWinDir = path.join(localApp, 'cargo', 'bin');
     const rtkExe = await writeMockRtk(cargoWinDir, {}, 'rtk.exe');
+    const altWinDir = path.join(home, 'alt-win-bin');
+    const altRtkExe = await writeMockRtk(altWinDir, {}, 'rtk.exe');
 
     const winFallback = resolveRtkBinary(
       { HOME: home, LOCALAPPDATA: localApp, Path: '', PATHEXT: '.EXE;.CMD' },
@@ -506,11 +554,25 @@ describe('GUI-safe rtk binary resolution', () => {
     expect(winFallback.resolved).toEqual({ bin: rtkExe, source: 'fallback', onPath: false });
 
     const onPathWin = resolveRtkBinary(
-      { HOME: home, Path: `${cargoWinDir}/`, RTK_BIN: rtkExe, PATHEXT: '.EXE' },
+      { HOME: home, Path: `${cargoWinDir}/`, PATHEXT: '.EXE' },
       DEFAULT_CONFIG,
       'win32',
     );
     expect(onPathWin.resolved).toEqual({ bin: rtkExe, source: 'PATH', onPath: true });
+
+    const overrideOnPathWin = resolveRtkBinary(
+      { HOME: home, Path: `${cargoWinDir}/`, RTK_BIN: rtkExe, PATHEXT: '.EXE' },
+      DEFAULT_CONFIG,
+      'win32',
+    );
+    expect(overrideOnPathWin.resolved).toEqual({ bin: rtkExe, source: 'RTK_BIN', onPath: true });
+
+    const lowerEnvOverrideWin = resolveRtkBinary(
+      { HOME: home, Path: `${cargoWinDir}/`, rtk_bin: altRtkExe, PATHEXT: '.EXE' },
+      DEFAULT_CONFIG,
+      'win32',
+    );
+    expect(lowerEnvOverrideWin.resolved).toEqual({ bin: altRtkExe, source: 'RTK_BIN', onPath: false });
 
     const missingWin = resolveRtkBinary({ HOME: home, Path: '' }, DEFAULT_CONFIG, 'win32');
     expect(missingWin).toEqual({ resolved: null, rejectedOverride: null });
@@ -735,6 +797,59 @@ describe('e2e node hook.mjs PreToolUse', () => {
     const unshimmedCall = await runHookProcess(['PreToolUse'], payload, offEnv);
     expect(unshimmedCall.exitCode).toBe(0);
     expect(parseSingleLineJson(unshimmedCall.stdout)).toEqual({});
+
+    const wrongPathDir = path.join(dir, 'wrong-on-path');
+    await mkdir(wrongPathDir, { recursive: true });
+    await writeFile(
+      path.join(wrongPathDir, 'rtk'),
+      '#!/bin/sh\necho wrong-rtk-ran >&2\nexit 99\n',
+      'utf8',
+    );
+    await chmod(path.join(wrongPathDir, 'rtk'), 0o755);
+
+    const overrideDir = path.join(dir, 'valid-override');
+    const overrideBin = await writeMockRtk(overrideDir);
+    const overrideDataDir = path.join(dir, 'data-override-collision');
+    const collisionPath = `${wrongPathDir}:${overrideDir}:/usr/bin:/bin`;
+    const overrideEnv = makeEnv(home, overrideDataDir, { PATH: collisionPath, RTK_BIN: overrideBin });
+    const overrideCall = await runHookProcess(['PreToolUse'], payload, overrideEnv);
+    expect(overrideCall.exitCode).toBe(0);
+    const overrideJson = parseSingleLineJson(overrideCall.stdout);
+    expect(overrideJson['decision']).toBe('allow');
+    const overrideCmd = asPlainObject(overrideJson['overwrite'])['CommandLine'];
+    if (typeof overrideCmd !== 'string') {
+      throw new Error('Expected CommandLine string');
+    }
+    const cacheDoc = asPlainObject(JSON.parse(await readFile(path.join(overrideDataDir, 'bin-cache.json'), 'utf8')));
+    expect(cacheDoc['bin']).toBe(overrideBin);
+    const overrideShell = await execSubprocess('/bin/sh', ['-c', overrideCmd], {
+      env: { PATH: collisionPath },
+      timeoutMs: 3000,
+    });
+    expect(overrideShell.exitCode).toBe(0);
+    expect(overrideShell.stdout.trim()).toBe('mock-rtk-ran:git status');
+
+    const cfgCollisionData = path.join(dir, 'data-cfg-collision');
+    await executeConfigAction(cfgCollisionData, 'set', 'rtk_bin', overrideBin);
+    const cfgCollisionEnv = makeEnv(home, cfgCollisionData, { PATH: `${wrongPathDir}:/usr/bin:/bin` });
+    const cfgCollisionCall = await runHookProcess(['PreToolUse'], payload, cfgCollisionEnv);
+    expect(cfgCollisionCall.exitCode).toBe(0);
+    const cfgCollisionCmd = asPlainObject(parseSingleLineJson(cfgCollisionCall.stdout)['overwrite'])['CommandLine'];
+    if (typeof cfgCollisionCmd !== 'string') {
+      throw new Error('Expected CommandLine string');
+    }
+    const cfgCollisionShell = await execSubprocess('/bin/sh', ['-c', cfgCollisionCmd], {
+      env: { PATH: `${wrongPathDir}:/usr/bin:/bin` },
+      timeoutMs: 3000,
+    });
+    expect(cfgCollisionShell.exitCode).toBe(0);
+    expect(cfgCollisionShell.stdout.trim()).toBe('mock-rtk-ran:git status');
+
+    const cfgSessionOut = await runHookProcess(['SessionStart'], '{}', cfgCollisionEnv);
+    expect(cfgSessionOut.exitCode).toBe(0);
+    const cfgSessionSteps = readInjectSteps(parseSingleLineJson(cfgSessionOut.stdout));
+    expect(cfgSessionSteps).toHaveLength(1);
+    expect(cfgSessionSteps[0]?.systemMessage.systemMessage).toBe(awarenessMessage('default'));
   });
 
   test('propagates deny and supports rtk rewrite fallback codes 0, 3, 2, 1', async () => {
@@ -785,7 +900,7 @@ describe('e2e node hook.mjs PreToolUse', () => {
         },
       ],
       ['deny2_msg', { decision: 'deny', reason: 'Blocked by rtk rewrite policy' }],
-      ['deny2_empty', {}],
+      ['deny2_empty', { decision: 'deny', reason: 'Blocked by RTK permission rule' }],
       ['defer1', {}],
     ];
 

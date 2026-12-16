@@ -33,13 +33,13 @@ agy plugin install /path/to/agy-rtk
 
 GUI launches often run with a minimal `PATH`. Binary resolution skips directories and non-executable files and picks the first executable named `rtk` in this order:
 
-1. Entries in `PATH`
-2. `RTK_BIN` environment variable, then `rtk_bin` from config (must be an absolute path to an executable `rtk`)
+1. `RTK_BIN` environment variable, then `rtk_bin` from config (must be an absolute path to an executable `rtk`)
+2. Entries in `PATH`
 3. Fallback directories: `~/.cargo/bin`, `~/.local/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` (and Windows `%LOCALAPPDATA%\cargo\bin`, `%ProgramFiles%\rtk`, `%ProgramFiles(x86)%\rtk`)
 
 Capability probing verifies `rtk gain --help` on that binary. On non-Token-Killer binaries, `PreToolUse` fails open with `{}`, and `SessionStart` emits a zero-token `user_markdown` warning advising `rtk_bin` or reordering `PATH` when `session_health` is `true`.
 
-When `rtk` resolves outside `PATH` on POSIX and `off_path_shim` is `true`, `PreToolUse` prepends `export PATH="${PATH:+$PATH:}"'<dir>'; ` to the rewritten command so execution succeeds without editing shell profiles. On Windows, or when `off_path_shim` is `false`, off-`PATH` rewrites defer with `{}` so the raw command runs unchanged.
+When `rtk` does not resolve first on `PATH` on POSIX and `off_path_shim` is `true`, `PreToolUse` prepends `export PATH='<dir>'"${PATH:+:$PATH}"; ` to the rewritten command so execution invokes the resolved binary without editing shell profiles. On Windows, or when `off_path_shim` is `false`, off-`PATH` or shadowed rewrites defer with `{}` so the raw command runs unchanged.
 
 Probe results are cached by `{ bin, mtimeMs, size }` in `$PLUGIN_DATA/bin-cache.json`. Hooks fail open with `{}` on timeouts, malformed stdin, or `RTK_DISABLED=1`. Pass `rtk bypass <cmd>` or `RTK_DISABLED=1 <cmd>` when you need unfiltered output.
 
@@ -68,7 +68,7 @@ Settings live in `$PLUGIN_DATA/config.json`. Data directory resolution follows t
 | `session_awareness` | `boolean` | `true` | Controls `SessionStart` injection of the `rtk` agent `systemMessage`. |
 | `awareness_level` | `'default' \| 'high' \| 'full'` | `'default'` | Selects awareness detail: basic recall/bypass (`default`), batching tips (`high`), or direct `rtk` subcommands (`full`). |
 | `off_path_shim` | `boolean` | `true` | Prepends a POSIX `PATH` export shim when `rtk` resolves off `PATH`; ignored on Windows. |
-| `rtk_bin` | `string` | `""` | Absolute path override to an executable `rtk` binary checked after `PATH` and `RTK_BIN`. |
+| `rtk_bin` | `string` | `""` | Absolute path override to an executable `rtk` binary checked after `RTK_BIN` and before `PATH`. |
 | `hook_timeout_ms` | `integer (200..9000)` | `2500` | Subprocess timeout in milliseconds for `rtk` rewrite invocations (probes cap at `3000` ms). |
 
 ## Companion CLI and skills

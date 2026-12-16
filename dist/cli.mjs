@@ -1,5 +1,6 @@
 // src/cli.ts
-import { realpathSync } from "node:fs";
+import { spawn as spawn2 } from "node:child_process";
+import { realpathSync as realpathSync2 } from "node:fs";
 import * as path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -486,7 +487,7 @@ import * as path3 from "node:path";
 
 // src/rtk.ts
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, statSync as statSync2 } from "node:fs";
+import { accessSync, constants, realpathSync, statSync as statSync2 } from "node:fs";
 import { stat as stat2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import * as path2 from "node:path";
@@ -583,21 +584,22 @@ function findExecutableInDir(dir, extensions, platform) {
   }
   return null;
 }
-function normalizeDirForCompare(dir, platform) {
-  const trimmed = dir.trim();
+function normalizeFilePathForCompare(filePath, platform) {
+  const trimmed = filePath.trim();
   if (platform === "win32") {
-    const unified = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (/^[A-Za-z]:$/.test(unified)) {
-      return `${unified.toLowerCase()}/`;
-    }
-    return (unified === "" && trimmed.startsWith("/") ? "/" : unified).toLowerCase();
+    return path2.win32.normalize(trimmed).toLowerCase();
   }
-  const stripped = trimmed.replace(/\/+$/, "");
-  return stripped === "" && trimmed.startsWith("/") ? "/" : stripped;
+  return path2.posix.normalize(trimmed);
 }
-function isDirOnPath(dir, pathEntries, platform) {
-  const target = normalizeDirForCompare(dir, platform);
-  return pathEntries.some((entry) => normalizeDirForCompare(entry, platform) === target);
+function isSameBinaryPath(a, b, platform) {
+  if (normalizeFilePathForCompare(a, platform) === normalizeFilePathForCompare(b, platform)) {
+    return true;
+  }
+  try {
+    return normalizeFilePathForCompare(realpathSync(a), platform) === normalizeFilePathForCompare(realpathSync(b), platform);
+  } catch {
+    return false;
+  }
 }
 function isValidOverrideCandidate(candidate, extensions, platform) {
   const pathMod = platform === "win32" ? path2.win32 : path2.posix;
@@ -608,26 +610,39 @@ function isValidOverrideCandidate(candidate, extensions, platform) {
   const nameMatches = platform === "win32" ? extensions.some((ext) => base.toLowerCase() === `rtk${ext.toLowerCase()}`) : base === "rtk";
   return nameMatches && isExecutableFile(candidate, platform);
 }
-function resolveOverrideCandidate(env, config, extensions, pathEntries, platform) {
-  const envBin = env["RTK_BIN"]?.trim() ?? "";
-  const cfgBin = config.rtk_bin.trim();
-  const candidate = envBin !== "" ? envBin : cfgBin;
-  if (candidate === "") {
-    return { resolved: null, rejectedOverride: null };
-  }
-  const source = envBin !== "" ? "RTK_BIN" : "config.rtk_bin";
-  if (!isValidOverrideCandidate(candidate, extensions, platform)) {
+function resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform) {
+  const candidates = [
+    { source: "RTK_BIN", value: getEnvValue(env, "RTK_BIN", platform)?.trim() ?? "" },
+    { source: "config.rtk_bin", value: config.rtk_bin.trim() }
+  ];
+  const rejections = [];
+  for (const { source, value } of candidates) {
+    if (value === "") {
+      continue;
+    }
+    if (!isValidOverrideCandidate(value, extensions, platform)) {
+      rejections.push(`${source}=${value} ignored (must be an absolute path to an executable file named rtk)`);
+      continue;
+    }
+    const onPath = firstPathMatch !== null && isSameBinaryPath(firstPathMatch, value, platform);
     return {
-      resolved: null,
-      rejectedOverride: `${source}=${candidate} ignored (must be an absolute path to an executable file named rtk)`
+      resolved: { bin: value, source, onPath },
+      rejectedOverride: rejections.length > 0 ? rejections.join("; ") : null
     };
   }
-  const pathMod = platform === "win32" ? path2.win32 : path2.posix;
-  const onPath = isDirOnPath(pathMod.dirname(candidate), pathEntries, platform);
   return {
-    resolved: { bin: candidate, source, onPath },
-    rejectedOverride: null
+    resolved: null,
+    rejectedOverride: rejections.length > 0 ? rejections.join("; ") : null
   };
+}
+function findFirstPathBinary(pathEntries, extensions, platform) {
+  for (const dir of pathEntries) {
+    const match = findExecutableInDir(dir, extensions, platform);
+    if (match !== null) {
+      return match;
+    }
+  }
+  return null;
 }
 function collectFallbackDirs(env, platform) {
   const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir2();
@@ -651,15 +666,16 @@ function collectFallbackDirs(env, platform) {
 function resolveRtkBinary(env, config, platform = process.platform) {
   const extensions = getExtensions(env, platform);
   const pathEntries = getPathEntries(env, platform);
-  for (const dir of pathEntries) {
-    const match = findExecutableInDir(dir, extensions, platform);
-    if (match !== null) {
-      return { resolved: { bin: match, source: "PATH", onPath: true }, rejectedOverride: null };
-    }
-  }
-  const override = resolveOverrideCandidate(env, config, extensions, pathEntries, platform);
+  const firstPathMatch = findFirstPathBinary(pathEntries, extensions, platform);
+  const override = resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform);
   if (override.resolved !== null) {
-    return { resolved: override.resolved, rejectedOverride: null };
+    return override;
+  }
+  if (firstPathMatch !== null) {
+    return {
+      resolved: { bin: firstPathMatch, source: "PATH", onPath: true },
+      rejectedOverride: override.rejectedOverride
+    };
   }
   for (const dir of collectFallbackDirs(env, platform)) {
     const match = findExecutableInDir(dir, extensions, platform);
@@ -818,7 +834,7 @@ function applyOffPathShim(rewritten, resolved, config, platform = process.platfo
     return { ok: false, reason: "off-path-unshimmed" };
   }
   const quotedDir = posixSingleQuote(path2.dirname(resolved.bin));
-  return { ok: true, command: `export PATH="\${PATH:+$PATH:}"${quotedDir}; ${rewritten}` };
+  return { ok: true, command: `export PATH=${quotedDir}"\${PATH:+:$PATH}"; ${rewritten}` };
 }
 function stripBom(text) {
   return text.replace(/^\uFEFF+/, "");
@@ -899,7 +915,7 @@ async function runFallbackRewrite(params, validCwd) {
   }
   if (res.exitCode === 2) {
     const msg = res.stdout.trim();
-    return msg !== "" ? { decision: "deny", reason: msg } : {};
+    return { decision: "deny", reason: msg !== "" ? msg : DEFAULT_DENY_REASON };
   }
   if (res.exitCode !== 0 && res.exitCode !== 3) {
     return {};
@@ -1284,9 +1300,10 @@ function extractRunCommandsFromJsonl(content) {
   }
   return out;
 }
+var POSIX_PATH_SHIM_RE = /^export\s+PATH=(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^;'"\s]+)+;\s*rtk\s+/;
 function isAlreadyRtkCommand(command) {
   const trimmed = command.trim();
-  return trimmed.startsWith("rtk ") || /^export\s+PATH=[^;]+;\s*rtk\s+/.test(trimmed);
+  return trimmed.startsWith("rtk ") || POSIX_PATH_SHIM_RE.test(trimmed);
 }
 var MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 async function readTranscriptText(filePath) {
@@ -1398,7 +1415,6 @@ function formatDiscoverReport(report) {
 
 // src/cli.ts
 var PLUGIN_VERSION = "0.1.0";
-var SUBCOMMAND_TIMEOUT_MS = 1e4;
 var DEFAULT_DISCOVER_LIMIT = 20;
 var USAGE_TEXT = [
   "Usage: agy-rtk <command> [options]",
@@ -1553,21 +1569,69 @@ async function resolveUsableRtk(dataDir, env, config, platform) {
   }
   return { ok: true, resolved, caps };
 }
-function formatExecStderr(subcommand, stderr, timedOut, spawnError) {
-  if (stderr !== "") {
-    return stderr;
+function collectStream(stream) {
+  const chunks = [];
+  if (stream === null) {
+    return chunks;
   }
-  if (timedOut) {
-    return `rtk ${subcommand} timed out
-`;
-  }
-  if (spawnError !== null) {
-    return `failed to run rtk ${subcommand}: ${spawnError}
-`;
-  }
-  return "";
+  stream.on("data", (chunk) => {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+  });
+  stream.on("error", () => {
+    return;
+  });
+  return chunks;
 }
-async function forwardRtkSubcommand(subcommand, args, env, platform) {
+function spawnForwardedSubcommand(bin, subcommand, args, env, stdioMode) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(result);
+    };
+    const stdio = stdioMode === "inherit" ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"];
+    try {
+      const child = spawn2(bin, [subcommand, ...args], {
+        env,
+        stdio,
+        windowsHide: true
+      });
+      const stdoutChunks = collectStream(child.stdout);
+      const stderrChunks = collectStream(child.stderr);
+      child.on("error", (err) => {
+        finish({
+          exitCode: 1,
+          stdout: "",
+          stderr: `failed to run rtk ${subcommand}: ${err.message}
+`
+        });
+      });
+      child.on("close", (code, signal) => {
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const capturedStderr = Buffer.concat(stderrChunks).toString("utf8");
+        const signalNotice = code === null && signal !== null && signal !== "SIGPIPE" && capturedStderr === "" ? `rtk ${subcommand} terminated by signal ${signal}
+` : "";
+        finish({
+          exitCode: code ?? 1,
+          stdout,
+          stderr: capturedStderr !== "" ? capturedStderr : signalNotice
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      finish({
+        exitCode: 1,
+        stdout: "",
+        stderr: `failed to run rtk ${subcommand}: ${msg}
+`
+      });
+    }
+  });
+}
+async function forwardRtkSubcommand(subcommand, args, env, platform, stdioMode) {
   if (subcommand === "recall" && args.length === 0) {
     return { exitCode: 1, stdout: "", stderr: `Usage: agy-rtk recall <args...>
 ` };
@@ -1579,15 +1643,7 @@ async function forwardRtkSubcommand(subcommand, args, env, platform) {
     return { exitCode: 1, stdout: "", stderr: `${rtk.message}
 ` };
   }
-  const res = await execSubprocess(rtk.resolved.bin, [subcommand, ...args], {
-    timeoutMs: SUBCOMMAND_TIMEOUT_MS,
-    env
-  });
-  return {
-    exitCode: res.exitCode ?? 1,
-    stdout: res.stdout,
-    stderr: formatExecStderr(subcommand, res.stderr, res.timedOut, res.spawnError)
-  };
+  return spawnForwardedSubcommand(rtk.resolved.bin, subcommand, args, env, stdioMode);
 }
 async function runCheckCommand(args, env, platform) {
   const command = args.join(" ").trim();
@@ -1718,12 +1774,12 @@ var COMMAND_HANDLERS = new Map([
   ["status", (args, env, platform) => runStatusOrDoctor("status", args, env, platform)],
   ["doctor", (args, env, platform) => runStatusOrDoctor("doctor", args, env, platform)],
   ["config", (args, env) => runConfigCommand(args, env)],
-  ["gain", (args, env, platform) => forwardRtkSubcommand("gain", args, env, platform)],
-  ["recall", (args, env, platform) => forwardRtkSubcommand("recall", args, env, platform)],
+  ["gain", (args, env, platform, stdioMode) => forwardRtkSubcommand("gain", args, env, platform, stdioMode)],
+  ["recall", (args, env, platform, stdioMode) => forwardRtkSubcommand("recall", args, env, platform, stdioMode)],
   ["check", (args, env, platform) => runCheckCommand(args, env, platform)],
   ["discover", (args, env, platform) => runDiscoverCommand(args, env, platform)]
 ]);
-async function runCli(argv, env = process.env, platform = process.platform) {
+async function runCli(argv, env = process.env, platform = process.platform, stdioMode = "capture") {
   const command = argv[0];
   if (command === undefined || command === "-h" || command === "--help") {
     return { exitCode: 0, stdout: USAGE_TEXT, stderr: "" };
@@ -1734,7 +1790,7 @@ async function runCli(argv, env = process.env, platform = process.platform) {
 
 ${USAGE_TEXT}` };
   }
-  return handler(argv.slice(1), env, platform);
+  return handler(argv.slice(1), env, platform, stdioMode);
 }
 function isMainModule() {
   const entry = process.argv[1];
@@ -1742,14 +1798,14 @@ function isMainModule() {
     return false;
   }
   try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path4.resolve(entry));
+    return realpathSync2(fileURLToPath(import.meta.url)) === realpathSync2(path4.resolve(entry));
   } catch {
     return false;
   }
 }
 async function main() {
   try {
-    const res = await runCli(process.argv.slice(2), process.env, process.platform);
+    const res = await runCli(process.argv.slice(2), process.env, process.platform, "inherit");
     if (res.stdout !== "") {
       process.stdout.write(res.stdout, "utf8");
     }

@@ -1,5 +1,5 @@
 import { execFile, spawn, type ExecFileException, type ExecFileOptions } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
@@ -185,26 +185,26 @@ function findExecutableInDir(
   return null;
 }
 
-function normalizeDirForCompare(dir: string, platform: string): string {
-  const trimmed = dir.trim();
+function normalizeFilePathForCompare(filePath: string, platform: string): string {
+  const trimmed = filePath.trim();
   if (platform === 'win32') {
-    const unified = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
-    if (/^[A-Za-z]:$/.test(unified)) {
-      return `${unified.toLowerCase()}/`;
-    }
-    return (unified === '' && trimmed.startsWith('/') ? '/' : unified).toLowerCase();
+    return path.win32.normalize(trimmed).toLowerCase();
   }
-  const stripped = trimmed.replace(/\/+$/, '');
-  return stripped === '' && trimmed.startsWith('/') ? '/' : stripped;
+  return path.posix.normalize(trimmed);
 }
 
-function isDirOnPath(
-  dir: string,
-  pathEntries: readonly string[],
-  platform: string,
-): boolean {
-  const target = normalizeDirForCompare(dir, platform);
-  return pathEntries.some((entry) => normalizeDirForCompare(entry, platform) === target);
+function isSameBinaryPath(a: string, b: string, platform: string): boolean {
+  if (normalizeFilePathForCompare(a, platform) === normalizeFilePathForCompare(b, platform)) {
+    return true;
+  }
+  try {
+    return (
+      normalizeFilePathForCompare(realpathSync(a), platform) ===
+      normalizeFilePathForCompare(realpathSync(b), platform)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isValidOverrideCandidate(
@@ -233,28 +233,51 @@ function resolveOverrideCandidate(
   env: NodeJS.ProcessEnv,
   config: AgyRtkConfig,
   extensions: readonly string[],
-  pathEntries: readonly string[],
+  firstPathMatch: string | null,
   platform: string,
 ): OverrideResolution {
-  const envBin = env['RTK_BIN']?.trim() ?? '';
-  const cfgBin = config.rtk_bin.trim();
-  const candidate = envBin !== '' ? envBin : cfgBin;
-  if (candidate === '') {
-    return { resolved: null, rejectedOverride: null };
-  }
-  const source: RtkResolutionSource = envBin !== '' ? 'RTK_BIN' : 'config.rtk_bin';
-  if (!isValidOverrideCandidate(candidate, extensions, platform)) {
+  const candidates: ReadonlyArray<{
+    readonly source: 'RTK_BIN' | 'config.rtk_bin';
+    readonly value: string;
+  }> = [
+    { source: 'RTK_BIN', value: getEnvValue(env, 'RTK_BIN', platform)?.trim() ?? '' },
+    { source: 'config.rtk_bin', value: config.rtk_bin.trim() },
+  ];
+  const rejections: string[] = [];
+  for (const { source, value } of candidates) {
+    if (value === '') {
+      continue;
+    }
+    if (!isValidOverrideCandidate(value, extensions, platform)) {
+      rejections.push(
+        `${source}=${value} ignored (must be an absolute path to an executable file named rtk)`,
+      );
+      continue;
+    }
+    const onPath = firstPathMatch !== null && isSameBinaryPath(firstPathMatch, value, platform);
     return {
-      resolved: null,
-      rejectedOverride: `${source}=${candidate} ignored (must be an absolute path to an executable file named rtk)`,
+      resolved: { bin: value, source, onPath },
+      rejectedOverride: rejections.length > 0 ? rejections.join('; ') : null,
     };
   }
-  const pathMod = platform === 'win32' ? path.win32 : path.posix;
-  const onPath = isDirOnPath(pathMod.dirname(candidate), pathEntries, platform);
   return {
-    resolved: { bin: candidate, source, onPath },
-    rejectedOverride: null,
+    resolved: null,
+    rejectedOverride: rejections.length > 0 ? rejections.join('; ') : null,
   };
+}
+
+function findFirstPathBinary(
+  pathEntries: readonly string[],
+  extensions: readonly string[],
+  platform: string,
+): string | null {
+  for (const dir of pathEntries) {
+    const match = findExecutableInDir(dir, extensions, platform);
+    if (match !== null) {
+      return match;
+    }
+  }
+  return null;
 }
 
 function collectFallbackDirs(env: NodeJS.ProcessEnv, platform: string): readonly string[] {
@@ -284,17 +307,18 @@ export function resolveRtkBinary(
 ): RtkResolveResult {
   const extensions = getExtensions(env, platform);
   const pathEntries = getPathEntries(env, platform);
+  const firstPathMatch = findFirstPathBinary(pathEntries, extensions, platform);
 
-  for (const dir of pathEntries) {
-    const match = findExecutableInDir(dir, extensions, platform);
-    if (match !== null) {
-      return { resolved: { bin: match, source: 'PATH', onPath: true }, rejectedOverride: null };
-    }
+  const override = resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform);
+  if (override.resolved !== null) {
+    return override;
   }
 
-  const override = resolveOverrideCandidate(env, config, extensions, pathEntries, platform);
-  if (override.resolved !== null) {
-    return { resolved: override.resolved, rejectedOverride: null };
+  if (firstPathMatch !== null) {
+    return {
+      resolved: { bin: firstPathMatch, source: 'PATH', onPath: true },
+      rejectedOverride: override.rejectedOverride,
+    };
   }
 
   for (const dir of collectFallbackDirs(env, platform)) {
@@ -497,7 +521,7 @@ export function applyOffPathShim(
     return { ok: false, reason: 'off-path-unshimmed' };
   }
   const quotedDir = posixSingleQuote(path.dirname(resolved.bin));
-  return { ok: true, command: `export PATH="\${PATH:+\$PATH:}"${quotedDir}; ${rewritten}` };
+  return { ok: true, command: `export PATH=${quotedDir}"\${PATH:+:\$PATH}"; ${rewritten}` };
 }
 
 export function stripBom(text: string): string {
@@ -593,7 +617,7 @@ async function runFallbackRewrite(
   }
   if (res.exitCode === 2) {
     const msg = res.stdout.trim();
-    return msg !== '' ? { decision: 'deny', reason: msg } : {};
+    return { decision: 'deny', reason: msg !== '' ? msg : DEFAULT_DENY_REASON };
   }
   if (res.exitCode !== 0 && res.exitCode !== 3) {
     return {};

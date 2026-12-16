@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,6 @@ import {
   checkLoopbackProxy,
   ensureRtkCapabilities,
   evaluatePreToolUse,
-  execSubprocess,
   resolveRtkBinary,
   type ProxyHealthStatus,
   type ResolvedRtk,
@@ -31,8 +31,9 @@ export type CliResult = {
   readonly stderr: string;
 };
 
+export type ForwardStdioMode = 'capture' | 'inherit';
+
 const PLUGIN_VERSION = '0.1.0';
-const SUBCOMMAND_TIMEOUT_MS = 10_000;
 const DEFAULT_DISCOVER_LIMIT = 20;
 
 const USAGE_TEXT = [
@@ -240,22 +241,76 @@ async function resolveUsableRtk(
   return { ok: true, resolved, caps };
 }
 
-function formatExecStderr(
+function collectStream(stream: NodeJS.ReadableStream | null): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  if (stream === null) {
+    return chunks;
+  }
+  stream.on('data', (chunk: Buffer | string) => {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+  });
+  stream.on('error', () => undefined);
+  return chunks;
+}
+
+function spawnForwardedSubcommand(
+  bin: string,
   subcommand: 'gain' | 'recall',
-  stderr: string,
-  timedOut: boolean,
-  spawnError: string | null,
-): string {
-  if (stderr !== '') {
-    return stderr;
-  }
-  if (timedOut) {
-    return `rtk ${subcommand} timed out\n`;
-  }
-  if (spawnError !== null) {
-    return `failed to run rtk ${subcommand}: ${spawnError}\n`;
-  }
-  return '';
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  stdioMode: ForwardStdioMode,
+): Promise<CliResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: CliResult): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(result);
+    };
+
+    const stdio =
+      stdioMode === 'inherit'
+        ? (['ignore', 'inherit', 'inherit'] as const)
+        : (['ignore', 'pipe', 'pipe'] as const);
+    try {
+      const child = spawn(bin, [subcommand, ...args], {
+        env,
+        stdio,
+        windowsHide: true,
+      });
+      const stdoutChunks = collectStream(child.stdout);
+      const stderrChunks = collectStream(child.stderr);
+      child.on('error', (err: Error) => {
+        finish({
+          exitCode: 1,
+          stdout: '',
+          stderr: `failed to run rtk ${subcommand}: ${err.message}\n`,
+        });
+      });
+      child.on('close', (code: number | null, signal: string | null) => {
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const capturedStderr = Buffer.concat(stderrChunks).toString('utf8');
+        const signalNotice =
+          code === null && signal !== null && signal !== 'SIGPIPE' && capturedStderr === ''
+            ? `rtk ${subcommand} terminated by signal ${signal}\n`
+            : '';
+        finish({
+          exitCode: code ?? 1,
+          stdout,
+          stderr: capturedStderr !== '' ? capturedStderr : signalNotice,
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      finish({
+        exitCode: 1,
+        stdout: '',
+        stderr: `failed to run rtk ${subcommand}: ${msg}\n`,
+      });
+    }
+  });
 }
 
 async function forwardRtkSubcommand(
@@ -263,6 +318,7 @@ async function forwardRtkSubcommand(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   platform: string,
+  stdioMode: ForwardStdioMode,
 ): Promise<CliResult> {
   if (subcommand === 'recall' && args.length === 0) {
     return { exitCode: 1, stdout: '', stderr: 'Usage: agy-rtk recall <args...>\n' };
@@ -273,15 +329,7 @@ async function forwardRtkSubcommand(
   if (!rtk.ok) {
     return { exitCode: 1, stdout: '', stderr: `${rtk.message}\n` };
   }
-  const res = await execSubprocess(rtk.resolved.bin, [subcommand, ...args], {
-    timeoutMs: SUBCOMMAND_TIMEOUT_MS,
-    env,
-  });
-  return {
-    exitCode: res.exitCode ?? 1,
-    stdout: res.stdout,
-    stderr: formatExecStderr(subcommand, res.stderr, res.timedOut, res.spawnError),
-  };
+  return spawnForwardedSubcommand(rtk.resolved.bin, subcommand, args, env, stdioMode);
 }
 
 async function runCheckCommand(
@@ -459,14 +507,15 @@ type SubcommandHandler = (
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   platform: string,
+  stdioMode: ForwardStdioMode,
 ) => Promise<CliResult>;
 
 const COMMAND_HANDLERS: ReadonlyMap<string, SubcommandHandler> = new Map<string, SubcommandHandler>([
   ['status', (args, env, platform) => runStatusOrDoctor('status', args, env, platform)],
   ['doctor', (args, env, platform) => runStatusOrDoctor('doctor', args, env, platform)],
   ['config', (args, env) => runConfigCommand(args, env)],
-  ['gain', (args, env, platform) => forwardRtkSubcommand('gain', args, env, platform)],
-  ['recall', (args, env, platform) => forwardRtkSubcommand('recall', args, env, platform)],
+  ['gain', (args, env, platform, stdioMode) => forwardRtkSubcommand('gain', args, env, platform, stdioMode)],
+  ['recall', (args, env, platform, stdioMode) => forwardRtkSubcommand('recall', args, env, platform, stdioMode)],
   ['check', (args, env, platform) => runCheckCommand(args, env, platform)],
   ['discover', (args, env, platform) => runDiscoverCommand(args, env, platform)],
 ]);
@@ -475,6 +524,7 @@ export async function runCli(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   platform: string = process.platform,
+  stdioMode: ForwardStdioMode = 'capture',
 ): Promise<CliResult> {
   const command = argv[0];
   if (command === undefined || command === '-h' || command === '--help') {
@@ -484,7 +534,7 @@ export async function runCli(
   if (handler === undefined) {
     return { exitCode: 1, stdout: '', stderr: `Unknown command: ${command}\n\n${USAGE_TEXT}` };
   }
-  return handler(argv.slice(1), env, platform);
+  return handler(argv.slice(1), env, platform, stdioMode);
 }
 
 function isMainModule(): boolean {
@@ -501,7 +551,7 @@ function isMainModule(): boolean {
 
 async function main(): Promise<void> {
   try {
-    const res = await runCli(process.argv.slice(2), process.env, process.platform);
+    const res = await runCli(process.argv.slice(2), process.env, process.platform, 'inherit');
     if (res.stdout !== '') {
       process.stdout.write(res.stdout, 'utf8');
     }

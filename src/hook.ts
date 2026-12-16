@@ -112,8 +112,8 @@ function diagnoseBinaryIssue(
   }
   if (!isExecutableOnPlatform(resolved, config, platform)) {
     return (
-      `agy-rtk: ${prefix}\`${resolved.bin}\` is not on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` +
-      'Add its directory to PATH or enable `off_path_shim` on POSIX.'
+      `agy-rtk: ${prefix}\`${resolved.bin}\` is not resolved first on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` +
+      'Place its directory first on PATH or enable `off_path_shim` on POSIX.'
     );
   }
   return rejectedOverride !== null ? `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.` : null;

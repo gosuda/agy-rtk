@@ -1,5 +1,5 @@
 // src/hook.ts
-import { realpathSync } from "node:fs";
+import { realpathSync as realpathSync2 } from "node:fs";
 import * as path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -264,7 +264,7 @@ async function writeBinCache(dataDir, caps) {
 
 // src/rtk.ts
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, statSync as statSync2 } from "node:fs";
+import { accessSync, constants, realpathSync, statSync as statSync2 } from "node:fs";
 import { stat as stat2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import * as path2 from "node:path";
@@ -361,21 +361,22 @@ function findExecutableInDir(dir, extensions, platform) {
   }
   return null;
 }
-function normalizeDirForCompare(dir, platform) {
-  const trimmed = dir.trim();
+function normalizeFilePathForCompare(filePath, platform) {
+  const trimmed = filePath.trim();
   if (platform === "win32") {
-    const unified = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (/^[A-Za-z]:$/.test(unified)) {
-      return `${unified.toLowerCase()}/`;
-    }
-    return (unified === "" && trimmed.startsWith("/") ? "/" : unified).toLowerCase();
+    return path2.win32.normalize(trimmed).toLowerCase();
   }
-  const stripped = trimmed.replace(/\/+$/, "");
-  return stripped === "" && trimmed.startsWith("/") ? "/" : stripped;
+  return path2.posix.normalize(trimmed);
 }
-function isDirOnPath(dir, pathEntries, platform) {
-  const target = normalizeDirForCompare(dir, platform);
-  return pathEntries.some((entry) => normalizeDirForCompare(entry, platform) === target);
+function isSameBinaryPath(a, b, platform) {
+  if (normalizeFilePathForCompare(a, platform) === normalizeFilePathForCompare(b, platform)) {
+    return true;
+  }
+  try {
+    return normalizeFilePathForCompare(realpathSync(a), platform) === normalizeFilePathForCompare(realpathSync(b), platform);
+  } catch {
+    return false;
+  }
 }
 function isValidOverrideCandidate(candidate, extensions, platform) {
   const pathMod = platform === "win32" ? path2.win32 : path2.posix;
@@ -386,26 +387,39 @@ function isValidOverrideCandidate(candidate, extensions, platform) {
   const nameMatches = platform === "win32" ? extensions.some((ext) => base.toLowerCase() === `rtk${ext.toLowerCase()}`) : base === "rtk";
   return nameMatches && isExecutableFile(candidate, platform);
 }
-function resolveOverrideCandidate(env, config, extensions, pathEntries, platform) {
-  const envBin = env["RTK_BIN"]?.trim() ?? "";
-  const cfgBin = config.rtk_bin.trim();
-  const candidate = envBin !== "" ? envBin : cfgBin;
-  if (candidate === "") {
-    return { resolved: null, rejectedOverride: null };
-  }
-  const source = envBin !== "" ? "RTK_BIN" : "config.rtk_bin";
-  if (!isValidOverrideCandidate(candidate, extensions, platform)) {
+function resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform) {
+  const candidates = [
+    { source: "RTK_BIN", value: getEnvValue(env, "RTK_BIN", platform)?.trim() ?? "" },
+    { source: "config.rtk_bin", value: config.rtk_bin.trim() }
+  ];
+  const rejections = [];
+  for (const { source, value } of candidates) {
+    if (value === "") {
+      continue;
+    }
+    if (!isValidOverrideCandidate(value, extensions, platform)) {
+      rejections.push(`${source}=${value} ignored (must be an absolute path to an executable file named rtk)`);
+      continue;
+    }
+    const onPath = firstPathMatch !== null && isSameBinaryPath(firstPathMatch, value, platform);
     return {
-      resolved: null,
-      rejectedOverride: `${source}=${candidate} ignored (must be an absolute path to an executable file named rtk)`
+      resolved: { bin: value, source, onPath },
+      rejectedOverride: rejections.length > 0 ? rejections.join("; ") : null
     };
   }
-  const pathMod = platform === "win32" ? path2.win32 : path2.posix;
-  const onPath = isDirOnPath(pathMod.dirname(candidate), pathEntries, platform);
   return {
-    resolved: { bin: candidate, source, onPath },
-    rejectedOverride: null
+    resolved: null,
+    rejectedOverride: rejections.length > 0 ? rejections.join("; ") : null
   };
+}
+function findFirstPathBinary(pathEntries, extensions, platform) {
+  for (const dir of pathEntries) {
+    const match = findExecutableInDir(dir, extensions, platform);
+    if (match !== null) {
+      return match;
+    }
+  }
+  return null;
 }
 function collectFallbackDirs(env, platform) {
   const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir2();
@@ -429,15 +443,16 @@ function collectFallbackDirs(env, platform) {
 function resolveRtkBinary(env, config, platform = process.platform) {
   const extensions = getExtensions(env, platform);
   const pathEntries = getPathEntries(env, platform);
-  for (const dir of pathEntries) {
-    const match = findExecutableInDir(dir, extensions, platform);
-    if (match !== null) {
-      return { resolved: { bin: match, source: "PATH", onPath: true }, rejectedOverride: null };
-    }
-  }
-  const override = resolveOverrideCandidate(env, config, extensions, pathEntries, platform);
+  const firstPathMatch = findFirstPathBinary(pathEntries, extensions, platform);
+  const override = resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform);
   if (override.resolved !== null) {
-    return { resolved: override.resolved, rejectedOverride: null };
+    return override;
+  }
+  if (firstPathMatch !== null) {
+    return {
+      resolved: { bin: firstPathMatch, source: "PATH", onPath: true },
+      rejectedOverride: override.rejectedOverride
+    };
   }
   for (const dir of collectFallbackDirs(env, platform)) {
     const match = findExecutableInDir(dir, extensions, platform);
@@ -596,7 +611,7 @@ function applyOffPathShim(rewritten, resolved, config, platform = process.platfo
     return { ok: false, reason: "off-path-unshimmed" };
   }
   const quotedDir = posixSingleQuote(path2.dirname(resolved.bin));
-  return { ok: true, command: `export PATH="\${PATH:+$PATH:}"${quotedDir}; ${rewritten}` };
+  return { ok: true, command: `export PATH=${quotedDir}"\${PATH:+:$PATH}"; ${rewritten}` };
 }
 function stripBom(text) {
   return text.replace(/^\uFEFF+/, "");
@@ -677,7 +692,7 @@ async function runFallbackRewrite(params, validCwd) {
   }
   if (res.exitCode === 2) {
     const msg = res.stdout.trim();
-    return msg !== "" ? { decision: "deny", reason: msg } : {};
+    return { decision: "deny", reason: msg !== "" ? msg : DEFAULT_DENY_REASON };
   }
   if (res.exitCode !== 0 && res.exitCode !== 3) {
     return {};
@@ -984,7 +999,7 @@ function diagnoseBinaryIssue(resolved, caps, rejectedOverride, config, platform)
     return `agy-rtk: ${prefix}\`${resolved.bin}\` (${caps.version}) lacks \`hook antigravity\` and \`rewrite\`. ` + "Upgrade `rtk` to enable command rewriting.";
   }
   if (!isExecutableOnPlatform(resolved, config, platform)) {
-    return `agy-rtk: ${prefix}\`${resolved.bin}\` is not on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` + "Add its directory to PATH or enable `off_path_shim` on POSIX.";
+    return `agy-rtk: ${prefix}\`${resolved.bin}\` is not resolved first on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` + "Place its directory first on PATH or enable `off_path_shim` on POSIX.";
   }
   return rejectedOverride !== null ? `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.` : null;
 }
@@ -1092,7 +1107,7 @@ function isMainModule() {
     return false;
   }
   try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path3.resolve(entry));
+    return realpathSync2(fileURLToPath(import.meta.url)) === realpathSync2(path3.resolve(entry));
   } catch {
     return false;
   }

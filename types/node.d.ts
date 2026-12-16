@@ -237,6 +237,7 @@ declare module "node:fs/promises" {
   export function lstat(path: string): Promise<Stats>;
   export function truncate(path: string, len?: number): Promise<void>;
   export function chmod(path: string, mode: number): Promise<void>;
+  export function symlink(target: string, path: string, type?: string): Promise<void>;
   export function utimes(
     path: string,
     atime: Date | number | string,
@@ -252,6 +253,7 @@ declare module "node:path" {
     join(...paths: readonly string[]): string;
     dirname(path: string): string;
     basename(path: string, suffix?: string): string;
+    normalize(path: string): string;
     isAbsolute(path: string): boolean;
   }
   export const posix: PlatformPath;
@@ -262,6 +264,7 @@ declare module "node:path" {
   export function join(...paths: readonly string[]): string;
   export function dirname(path: string): string;
   export function basename(path: string, suffix?: string): string;
+  export function normalize(path: string): string;
   export function isAbsolute(path: string): boolean;
 }
 

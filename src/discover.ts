@@ -171,9 +171,12 @@ export function extractRunCommandsFromJsonl(content: string): readonly string[] 
   return out;
 }
 
+const POSIX_PATH_SHIM_RE =
+  /^export\s+PATH=(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^;'"\s]+)+;\s*rtk\s+/;
+
 export function isAlreadyRtkCommand(command: string): boolean {
   const trimmed = command.trim();
-  return trimmed.startsWith('rtk ') || /^export\s+PATH=[^;]+;\s*rtk\s+/.test(trimmed);
+  return trimmed.startsWith('rtk ') || POSIX_PATH_SHIM_RE.test(trimmed);
 }
 
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
