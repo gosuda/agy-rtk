@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -139,6 +139,7 @@ type MockRtkMode = {
   readonly proxyPidFile?: string | undefined;
   readonly proxyStartMode?: 'ok' | 'hang' | 'fail' | undefined;
   readonly hangProbe?: MockHangProbe | undefined;
+  readonly killProbe?: MockHangProbe | undefined;
   readonly unlinkOnProbe?: 'version' | 'gain' | undefined;
 };
 
@@ -157,6 +158,7 @@ async function writeMockRtk(dir: string, mode: MockRtkMode = {}, fileName = 'rtk
     proxyPidFile: mode.proxyPidFile ?? '',
     proxyStartMode: mode.proxyStartMode ?? 'ok',
     hangProbe: mode.hangProbe ?? '',
+    killProbe: mode.killProbe ?? '',
     unlinkOnProbe: mode.unlinkOnProbe ?? '',
     selfPath: binPath,
   });
@@ -174,25 +176,30 @@ if (cfg.probeLogPath) {
 }
 if (args[0] === '--version') {
   if (cfg.hangProbe === 'version') await hangForever();
+  if (cfg.killProbe === 'version') process.kill(process.pid, 'SIGKILL');
   if (cfg.unlinkOnProbe === 'version') unlinkSync(cfg.selfPath);
   console.log(cfg.version);
   process.exit(0);
 }
 if (args[0] === 'gain' && args[1] === '--help') {
   if (cfg.hangProbe === 'gain') await hangForever();
+  if (cfg.killProbe === 'gain') process.kill(process.pid, 'SIGKILL');
   if (cfg.unlinkOnProbe === 'gain') unlinkSync(cfg.selfPath);
   process.exit(cfg.isTokenKiller ? 0 : 1);
 }
 if (args[0] === 'hook' && args[1] === 'antigravity' && args[2] === '--help') {
   if (cfg.hangProbe === 'antigravity-help') await hangForever();
+  if (cfg.killProbe === 'antigravity-help') process.kill(process.pid, 'SIGKILL');
   process.exit(cfg.hasAntigravity ? 0 : 1);
 }
 if (args[0] === 'rewrite' && args[1] === '--help') {
   if (cfg.hangProbe === 'rewrite-help') await hangForever();
+  if (cfg.killProbe === 'rewrite-help') process.kill(process.pid, 'SIGKILL');
   process.exit(cfg.hasRewrite ? 0 : 1);
 }
 if (args[0] === 'llm-proxy' && args[1] === '--help') {
   if (cfg.hangProbe === 'llm-proxy-help') await hangForever();
+  if (cfg.killProbe === 'llm-proxy-help') process.kill(process.pid, 'SIGKILL');
   process.exit(cfg.hasLlmProxy ? 0 : 1);
 }
 if (args[0] === 'hook' && args[1] === 'antigravity') {
@@ -649,6 +656,24 @@ describe('capability probing and stat cache', () => {
       }
     }
   });
+
+  test('returns null without writing bin-cache.json when a sub-probe is killed by signal', async () => {
+    const dir = await makeTempDir();
+    for (const killProbe of ['gain', 'rewrite-help'] as const) {
+      const dataDir = path.join(dir, `data-kill-${killProbe}`);
+      const probeLog = path.join(dir, `probes-kill-${killProbe}.log`);
+      const bin = await writeMockRtk(path.join(dir, `bin-kill-${killProbe}`), {
+        killProbe,
+        hasAntigravity: true,
+        hasRewrite: true,
+        hasLlmProxy: true,
+        probeLogPath: probeLog,
+      });
+      const caps = await ensureRtkCapabilities(dataDir, bin, 2500);
+      expect(caps).toBeNull();
+      expect(existsSync(path.join(dataDir, 'bin-cache.json'))).toBe(false);
+    }
+  });
 });
 
 describe('e2e node hook.mjs PreToolUse', () => {
@@ -881,6 +906,22 @@ describe('e2e node hook.mjs PreToolUse', () => {
     );
     expect(hungRes.exitCode).toBe(0);
     expect(parseSingleLineJson(hungRes.stdout)).toEqual({});
+
+    const epipeOutcome = await new Promise<{ readonly code: number | null; readonly signal: string | null }>(
+      (resolve, reject) => {
+        const child = spawn(nodeExecutable, [hookBundlePath, 'PreToolUse'], {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        child.on('error', reject);
+        child.on('close', (code, signal) => resolve({ code, signal }));
+        child.stdout?.destroy?.();
+        child.stdin?.write(preToolPayload('git status'), 'utf8', () => {
+          child.stdin?.end?.();
+        });
+      },
+    );
+    expect(epipeOutcome).toEqual({ code: 0, signal: null });
 
     const noCapRes = await runPreToolRewrite({
       rawPayload: preToolPayload('git status'),

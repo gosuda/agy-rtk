@@ -42,6 +42,14 @@ for tool in bun node agy; do
 done
 printf 'bun: %s\nnode: %s\nagy: %s\n' "$(bun --version)" "$(node --version)" "$(agy --version)"
 
+shopt -s nullglob
+ts_lib=$(
+  pick_first_file "$bun_cache"/typescript@6.*/lib/typescript.js \
+    || pick_first_file "$bun_cache"/typescript@5.*/lib/typescript.js \
+    || true
+)
+shopt -u nullglob
+
 echo "[2/8] Build ESM bundles"
 ./scripts/build.sh
 for bundle in dist/hook.mjs dist/cli.mjs; do
@@ -52,22 +60,43 @@ for bundle in dist/hook.mjs dist/cli.mjs; do
 done
 node -e '
 const fs = require("node:fs");
+const tsLib = process.argv[1];
+const ts = tsLib ? require(tsLib) : null;
 for (const file of ["dist/hook.mjs", "dist/cli.mjs"]) {
   const text = fs.readFileSync(file, "utf8");
   const specs = [];
-  const staticRe = /(?:^|\n)\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
-  for (const m of text.matchAll(staticRe)) {
-    specs.push(m[1]);
-  }
-  const dynamicRe = /\b(?:import|require)\s*\(\s*([^)]+?)\s*\)/g;
-  for (const m of text.matchAll(dynamicRe)) {
-    const arg = m[1].trim();
-    const lit = /^["'\'']([^"'\'']+)["'\'']$/.exec(arg);
-    if (!lit) {
-      console.error(`non-literal dynamic import/require in ${file}: ${arg}`);
-      process.exit(1);
+  if (ts) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const visit = (node) => {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+        if (ts.isStringLiteral(node.moduleSpecifier)) {
+          specs.push(node.moduleSpecifier.text);
+        } else {
+          console.error(`non-literal module specifier in ${file}`);
+          process.exit(1);
+        }
+      } else if (ts.isCallExpression(node)) {
+        const expr = node.expression;
+        if (expr.kind === ts.SyntaxKind.ImportKeyword) {
+          const arg = node.arguments[0];
+          if (!arg || !ts.isStringLiteral(arg)) {
+            console.error(`non-literal dynamic import in ${file}`);
+            process.exit(1);
+          }
+          specs.push(arg.text);
+        } else if (ts.isIdentifier(expr) && (expr.text === "require" || expr.text === "__require")) {
+          console.error(`forbidden CJS ${expr.text}() call in ESM bundle ${file}`);
+          process.exit(1);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  } else {
+    const staticRe = /(?:^|\n)\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
+    for (const m of text.matchAll(staticRe)) {
+      specs.push(m[1]);
     }
-    specs.push(lit[1]);
   }
   if (specs.length === 0) {
     console.error(`no ESM imports found in ${file}`);
@@ -80,7 +109,7 @@ for (const file of ["dist/hook.mjs", "dist/cli.mjs"]) {
     }
   }
 }
-'
+' "$ts_lib"
 
 echo "[3/8] Strict Antigravity plugin validation"
 if ! HOME="$scratch" agy plugin validate --strict --json "$root" >"$scratch/validate.json"; then
@@ -215,13 +244,6 @@ echo "[6/8] Behavioral and e2e test suite"
 HOME="$scratch" AGY_RTK_DATA_DIR="$scratch/data" bun test
 
 echo "[7/8] Refused-construct scan (any, !, as unknown as)"
-shopt -s nullglob
-ts_lib=$(
-  pick_first_file "$bun_cache"/typescript@6.*/lib/typescript.js \
-    || pick_first_file "$bun_cache"/typescript@5.*/lib/typescript.js \
-    || true
-)
-shopt -u nullglob
 if [[ -n "$ts_lib" ]]; then
   node -e '
 const fs = require("node:fs");

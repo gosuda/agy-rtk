@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -338,6 +338,22 @@ describe('transcript discovery scanner', () => {
     expect(formatted).toContain('2x  cargo test -> rtk cargo test');
     expect(formatted).toContain('2x  git status -> rtk git status');
     expect(formatted.includes('\u2014')).toBe(false);
+
+    const dirEntry = path.join(dir, 'not-a-file.jsonl');
+    await mkdir(dirEntry, { recursive: true });
+    const oversized = path.join(dir, 'oversized.jsonl');
+    await writeFile(oversized, '', 'utf8');
+    await truncate(oversized, 32 * 1024 * 1024 + 1);
+    const boundedReport = await discoverMissedSavings({
+      transcriptPaths: [dirEntry, oversized],
+      resolved,
+      caps,
+      config: DEFAULT_CONFIG,
+      limit: 5,
+      env: makeEnv(dir, dir),
+    });
+    expect(boundedReport.transcriptsScanned).toBe(0);
+    expect(boundedReport.totalRunCommands).toBe(0);
   });
 });
 

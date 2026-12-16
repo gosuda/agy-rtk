@@ -18,6 +18,7 @@ declare namespace NodeJS {
     on(event: "error", listener: (err: Error) => void): this;
     on(event: string, listener: (...args: readonly unknown[]) => void): this;
     read?(): string | Buffer | null;
+    destroy?(): this;
     [Symbol.asyncIterator](): AsyncIterableIterator<string | Buffer>;
   }
 
@@ -234,6 +235,7 @@ declare module "node:fs/promises" {
   ): Promise<string[]>;
   export function stat(path: string): Promise<Stats>;
   export function lstat(path: string): Promise<Stats>;
+  export function truncate(path: string, len?: number): Promise<void>;
   export function chmod(path: string, mode: number): Promise<void>;
   export function utimes(
     path: string,

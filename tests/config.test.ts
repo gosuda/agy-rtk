@@ -433,6 +433,7 @@ describe('resolveDataDir precedence', () => {
     ).toBe('/tmp/from-plugin-data');
 
     expect(path.isAbsolute(resolveDataDir({ HOME: home }))).toBe(true);
+    expect(path.isAbsolute(resolveDataDir({}))).toBe(true);
   });
 
   test('picks surface config.json with largest mtimeMs and falls back to antigravity-cli', async () => {
