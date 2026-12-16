@@ -204,7 +204,7 @@ async function readBoundedFileHandle(
 ): Promise<string | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const bufSize = Math.min(Math.max(expectedSize, READ_CHUNK_BYTES), READ_CHUNK_BYTES);
+  const bufSize = Math.min(Math.max(expectedSize + 1, 1024), READ_CHUNK_BYTES);
   while (total <= MAX_TRANSCRIPT_BYTES) {
     const buf = Buffer.alloc(bufSize);
     const { bytesRead } = await handle.read(buf, 0, buf.byteLength, null);

@@ -847,6 +847,15 @@ describe('companion CLI e2e via node cli.mjs', () => {
     expect(missingBinDiscover.exitCode).toBe(1);
     expect(missingBinDiscover.stderr).toContain('rtk binary not found');
 
+    const ansiOverrideDiscover = await runCli(
+      ['discover', '--transcript', fixture],
+      makeEnv(home, dataDir, { RTK_BIN: 'bad\u001b[31m-override' }),
+      'win32',
+    );
+    expect(ansiOverrideDiscover.exitCode).toBe(1);
+    expect(ansiOverrideDiscover.stderr).not.toContain('\u001b');
+    expect(ansiOverrideDiscover.stderr).toContain('RTK_BIN=bad-override ignored');
+
     const wrongBinDir = path.join(home, 'wrong-bin');
     await writeMockRtk(wrongBinDir, { isTokenKiller: false });
     const wrongBinDiscover = await runCliProcess(

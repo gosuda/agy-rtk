@@ -241,15 +241,16 @@ async function resolveUsableRtk(
 ): Promise<UsableRtkResult> {
   const { resolved, rejectedOverride } = resolveRtkBinary(env, config, platform);
   if (resolved === null) {
-    const detail = rejectedOverride !== null ? ` (${rejectedOverride})` : '';
+    const detail = rejectedOverride !== null ? ` (${sanitizeTerminalText(rejectedOverride)})` : '';
     return { ok: false, message: `rtk binary not found${detail}` };
   }
+  const safeBin = sanitizeTerminalText(resolved.bin);
   const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms, { env });
   if (caps === null) {
-    return { ok: false, message: `failed to probe rtk binary at ${resolved.bin}` };
+    return { ok: false, message: `failed to probe rtk binary at ${safeBin}` };
   }
   if (!caps.isRtkTokenKiller) {
-    return { ok: false, message: `${resolved.bin} is not Rust Token Killer (rtk gain --help failed)` };
+    return { ok: false, message: `${safeBin} is not Rust Token Killer (rtk gain --help failed)` };
   }
   return { ok: true, resolved, caps };
 }

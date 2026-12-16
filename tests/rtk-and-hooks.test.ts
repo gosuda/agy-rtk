@@ -1607,15 +1607,19 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
       ),
     ).toEqual({ kind: 'foreign_listener', url: `http://127.0.0.1:${nonHttpAddr.port}` });
 
+    let ipv6Srv: { readonly url: string; readonly port: number; readonly bind: string } | null = null;
     try {
-      const ipv6Srv = await startHttpServer(
+      ipv6Srv = await startHttpServer(
         () => ({ status: 200, body: JSON.stringify({ service: 'rtk-proxy' }) }),
         '::1',
       );
+    } catch {
+      ipv6Srv = null;
+    }
+    if (ipv6Srv !== null) {
       expect(
         await checkLoopbackProxy({ ANTHROPIC_BASE_URL: `http://localhost:${ipv6Srv.port}` }, resolved, caps),
       ).toEqual({ kind: 'healthy', url: `http://localhost:${ipv6Srv.port}` });
-    } catch {
     }
 
     const ssForeign = await runHookProcess(
