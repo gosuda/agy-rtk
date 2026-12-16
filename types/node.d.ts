@@ -79,64 +79,18 @@ interface BufferConstructor {
 
 declare const Buffer: BufferConstructor;
 
-interface URLSearchParams {
-  get(name: string): string | null;
-  has(name: string): boolean;
-  set(name: string, value: string): void;
-  toString(): string;
-}
-
 declare class URL {
   constructor(input: string, base?: string | URL);
-  href: string;
-  origin: string;
-  protocol: string;
-  host: string;
-  hostname: string;
-  port: string;
-  pathname: string;
-  search: string;
-  readonly searchParams: URLSearchParams;
-  hash: string;
+  readonly href: string;
+  readonly origin: string;
+  readonly protocol: string;
+  readonly username: string;
+  readonly password: string;
+  readonly hostname: string;
+  readonly port: string;
+  readonly pathname: string;
   toString(): string;
 }
-
-interface Headers {
-  get(name: string): string | null;
-  has(name: string): boolean;
-  set(name: string, value: string): void;
-}
-
-interface AbortSignal {
-  readonly aborted: boolean;
-  readonly reason: unknown;
-  addEventListener?(type: string, listener: () => void): void;
-}
-
-interface AbortSignalConstructor {
-  timeout(milliseconds: number): AbortSignal;
-}
-
-declare const AbortSignal: AbortSignalConstructor;
-
-interface RequestInit {
-  method?: string | undefined;
-  headers?: Record<string, string> | Headers | undefined;
-  body?: string | Uint8Array | undefined;
-  signal?: AbortSignal | undefined;
-}
-
-interface Response {
-  readonly ok: boolean;
-  readonly status: number;
-  readonly statusText: string;
-  readonly headers: Headers;
-  text(): Promise<string>;
-  json(): Promise<unknown>;
-  arrayBuffer(): Promise<ArrayBuffer>;
-}
-
-declare function fetch(input: string | URL, init?: RequestInit): Promise<Response>;
 
 declare module "node:fs" {
   export interface Stats {
@@ -299,7 +253,6 @@ declare module "node:child_process" {
     encoding?: string | undefined;
     timeout?: number | undefined;
     maxBuffer?: number | undefined;
-    signal?: AbortSignal | undefined;
     windowsHide?: boolean | undefined;
   }
 
@@ -310,7 +263,6 @@ declare module "node:child_process" {
     detached?: boolean | undefined;
     shell?: boolean | string | undefined;
     timeout?: number | undefined;
-    signal?: AbortSignal | undefined;
     windowsHide?: boolean | undefined;
   }
 
@@ -345,6 +297,12 @@ declare module "node:child_process" {
     callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
   ): ChildProcess;
 
+  export function execFileSync(
+    file: string,
+    args?: readonly string[],
+    options?: ExecFileOptions,
+  ): string;
+
   export function spawn(
     command: string,
     args?: readonly string[],
@@ -372,6 +330,8 @@ declare module "node:net" {
   export interface Server {
     listen(port?: number, host?: string, listeningListener?: () => void): this;
     close(callback?: (err?: Error) => void): this;
+    closeAllConnections?(): void;
+    on(event: "connection", listener: (socket: Socket) => void): this;
     address(): AddressInfo | string | null;
   }
 
@@ -432,6 +392,8 @@ declare module "node:http" {
   export interface Server {
     listen(port?: number, host?: string, listeningListener?: () => void): this;
     close(callback?: (err?: Error) => void): this;
+    closeAllConnections?(): void;
+    on(event: "connection", listener: (socket: Socket) => void): this;
     address(): AddressInfo | string | null;
   }
 

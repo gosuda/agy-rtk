@@ -1,7 +1,4 @@
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   CONFIG_KEYS,
   executeConfigAction,
@@ -10,20 +7,19 @@ import {
   type AgyRtkConfig,
   type RtkBinCapabilities,
 } from './config';
-import { PLUGIN_NAME, PLUGIN_VERSION } from './shared';
 import {
   discoverMissedSavings,
   findAntigravityTranscripts,
   formatDiscoverReport,
 } from './discover';
+import { evaluatePreToolCommand } from './rewrite';
+import { checkLoopbackProxy, type ProxyHealthStatus } from './proxy';
 import {
-  checkLoopbackProxy,
   ensureRtkCapabilities,
-  evaluatePreToolUse,
   resolveRtkBinary,
-  type ProxyHealthStatus,
   type ResolvedRtk,
 } from './rtk';
+import { formatErrorMessage, isMainModule, PLUGIN_NAME, PLUGIN_VERSION } from './shared';
 
 export type CliResult = {
   readonly exitCode: number;
@@ -340,14 +336,7 @@ async function runCheckCommand(
   if (command === '') {
     return { exitCode: 1, stdout: '', stderr: 'Usage: agy-rtk check <command...>\n' };
   }
-  const rawPayload = JSON.stringify({
-    hookEventName: 'PreToolUse',
-    toolCall: {
-      name: 'run_command',
-      args: { CommandLine: command },
-    },
-  });
-  const res = await evaluatePreToolUse(rawPayload, env, platform);
+  const res = await evaluatePreToolCommand(command, undefined, env, platform);
   if ('decision' in res && res.decision === 'deny') {
     return { exitCode: 0, stdout: `deny: ${res.reason}\n`, stderr: '' };
   }
@@ -536,18 +525,6 @@ export async function runCli(
   return handler(argv.slice(1), env, platform, stdioMode);
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined || entry === '') {
-    return false;
-  }
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path.resolve(entry));
-  } catch {
-    return false;
-  }
-}
-
 async function main(): Promise<void> {
   try {
     const res = await runCli(process.argv.slice(2), process.env, process.platform, 'inherit');
@@ -559,12 +536,11 @@ async function main(): Promise<void> {
     }
     process.exitCode = res.exitCode;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`agy-rtk error: ${msg}\n`, 'utf8');
+    process.stderr.write(`agy-rtk error: ${formatErrorMessage(err)}\n`, 'utf8');
     process.exitCode = 1;
   }
 }
 
-if (isMainModule()) {
+if (isMainModule(import.meta.url)) {
   void main();
 }

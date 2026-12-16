@@ -1,16 +1,21 @@
-import { execFile, spawn, type ExecFileException, type ExecFileOptions } from 'node:child_process';
+import { execFile, type ExecFileException, type ExecFileOptions } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import * as path from 'node:path';
 import {
-  loadConfig,
   readBinCache,
-  resolveDataDir,
   writeBinCache,
   type AgyRtkConfig,
   type RtkBinCapabilities,
 } from './config';
+import {
+  formatErrorMessage,
+  getEnvValue,
+  remainingBudgetMs,
+  resolveHomeDir,
+  resolveValidatedEnvDir,
+  sanitizeTerminalText,
+} from './shared';
 
 export type RtkResolutionSource = 'PATH' | 'RTK_BIN' | 'config.rtk_bin' | 'fallback';
 
@@ -42,119 +47,49 @@ export type ExecSubprocessResult = {
   readonly stderr: string;
 };
 
-export type ShimResult =
-  | { readonly ok: true; readonly command: string }
-  | { readonly ok: false; readonly reason: 'off-path-unshimmed' };
-
-export type PreToolUseResponse =
-  | Readonly<Record<string, never>>
-  | { readonly decision: 'deny'; readonly reason: string }
-  | {
-      readonly decision: 'allow';
-      readonly reason: string;
-      readonly overwrite: { readonly CommandLine: string };
-    };
-
-export type RunPreToolRewriteParams = {
-  readonly rawPayload: string;
-  readonly commandLine: string;
-  readonly cwd?: string | undefined;
-  readonly resolved: ResolvedRtk;
-  readonly caps: RtkBinCapabilities;
-  readonly config: AgyRtkConfig;
+export type EnsureCapabilitiesOptions = {
   readonly env?: NodeJS.ProcessEnv | undefined;
-  readonly platform?: string | undefined;
+  readonly deadlineMs?: number | undefined;
 };
-
-export type ProxyHealthStatus =
-  | { readonly kind: 'unconfigured' }
-  | { readonly kind: 'healthy'; readonly url: string }
-  | { readonly kind: 'started'; readonly url: string }
-  | { readonly kind: 'starting'; readonly url: string }
-  | { readonly kind: 'foreign_listener'; readonly url: string }
-  | { readonly kind: 'start_failed'; readonly url: string; readonly error: string };
 
 const DEFAULT_MAX_BUFFER = 2 * 1024 * 1024;
 const PROBE_TIMEOUT_CAP_MS = 3000;
-const PROXY_HEALTH_TIMEOUT_MS = 150;
-const PROXY_POLL_INTERVAL_MS = 50;
-const PROXY_START_WAIT_MS = 700;
-const WIN_DEFAULT_PATHEXT = '.EXE;.CMD;.BAT;.COM';
-const REWRITE_ALLOW_REASON = 'Rewritten by agy-rtk for token optimization.';
-const DEFAULT_DENY_REASON = 'Blocked by RTK permission rule';
+const MAX_VERSION_LENGTH = 64;
+const WIN_PATHEXT_TOKEN_RE = /^\.[a-z0-9]+$/i;
+const WIN_ALLOWED_PATHEXT: ReadonlySet<string> = new Set(['.EXE', '.COM']);
+const WIN_DEFAULT_EXTS: readonly string[] = ['.EXE', '.COM'];
 const POSIX_SYSTEM_BIN_DIRS: readonly string[] = [
   '/home/linuxbrew/.linuxbrew/bin',
   '/opt/homebrew/bin',
   '/usr/local/bin',
   '/usr/bin',
 ];
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
-  '127.0.0.1',
-  'localhost',
-  '[::1]',
-  '::1',
-]);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function formatErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function getEnvValue(env: NodeJS.ProcessEnv, name: string, platform: string): string | undefined {
-  const direct = env[name];
-  if (direct !== undefined || platform !== 'win32') {
-    return direct;
-  }
-  const lower = name.toLowerCase();
-  for (const key of Object.keys(env)) {
-    if (key.toLowerCase() === lower) {
-      return env[key];
+function parseValidPathext(raw: string): string[] {
+  const valid: string[] = [];
+  for (const token of raw.split(';')) {
+    const upper = token.trim().toUpperCase();
+    if (WIN_PATHEXT_TOKEN_RE.test(upper) && WIN_ALLOWED_PATHEXT.has(upper) && !valid.includes(upper)) {
+      valid.push(upper);
     }
   }
-  return undefined;
+  return valid;
 }
 
 function getExtensions(env: NodeJS.ProcessEnv, platform: string): readonly string[] {
   if (platform !== 'win32') {
     return [''];
   }
-  const raw = getEnvValue(env, 'PATHEXT', platform);
-  const text = raw !== undefined && raw.trim() !== '' ? raw : WIN_DEFAULT_PATHEXT;
-  const rawList = text
-    .split(';')
-    .map((ext) => ext.trim())
-    .filter((ext) => ext !== '');
-  const baseList = rawList.length > 0 ? rawList : ['.EXE', '.CMD', '.BAT', '.COM'];
+  const parsed = parseValidPathext(getEnvValue(env, 'PATHEXT', platform) ?? '');
+  const baseList = parsed.length > 0 ? parsed : WIN_DEFAULT_EXTS;
+  if (process.platform === 'win32') {
+    return baseList;
+  }
   const expanded: string[] = [];
   for (const ext of baseList) {
-    if (!expanded.includes(ext)) {
-      expanded.push(ext);
-    }
-    const lower = ext.toLowerCase();
-    if (!expanded.includes(lower)) {
-      expanded.push(lower);
-    }
+    expanded.push(ext, ext.toLowerCase());
   }
   return expanded;
-}
-
-function getPathEntries(env: NodeJS.ProcessEnv, platform: string): readonly string[] {
-  const raw = getEnvValue(env, 'PATH', platform);
-  if (raw === undefined || raw.trim() === '') {
-    return [];
-  }
-  const delim = platform === 'win32' ? ';' : ':';
-  return raw
-    .split(delim)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== '');
 }
 
 function isExecutableFile(filePath: string, platform: string): boolean {
@@ -185,12 +120,14 @@ function findExecutableInDir(
   return null;
 }
 
+function normalizeDirKey(dir: string, platform: string): string {
+  return platform === 'win32' ? path.win32.normalize(dir).toLowerCase() : path.posix.normalize(dir);
+}
+
 function normalizeFilePathForCompare(filePath: string, platform: string): string {
-  const trimmed = filePath.trim();
-  if (platform === 'win32') {
-    return path.win32.normalize(trimmed).toLowerCase();
-  }
-  return path.posix.normalize(trimmed);
+  return platform === 'win32'
+    ? path.win32.normalize(filePath).toLowerCase()
+    : path.posix.normalize(filePath);
 }
 
 function isSameBinaryPath(a: string, b: string, platform: string): boolean {
@@ -212,6 +149,9 @@ function isValidOverrideCandidate(
   extensions: readonly string[],
   platform: string,
 ): boolean {
+  if (candidate.includes('\0')) {
+    return false;
+  }
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   if (!pathMod.isAbsolute(candidate)) {
     return false;
@@ -224,18 +164,84 @@ function isValidOverrideCandidate(
   return nameMatches && isExecutableFile(candidate, platform);
 }
 
-type OverrideResolution = {
-  readonly resolved: ResolvedRtk | null;
-  readonly rejectedOverride: string | null;
+type PathScanResult = {
+  readonly bin: string | null;
+  readonly safeOnPath: boolean;
+  readonly scannedDirs: ReadonlySet<string>;
 };
+
+type NormalizedSegment = {
+  readonly dir: string | null;
+  readonly unsafe: boolean;
+};
+
+function normalizePosixPathSegment(rawSegment: string): NormalizedSegment {
+  if (rawSegment === '' || rawSegment.includes('\0') || !path.posix.isAbsolute(rawSegment)) {
+    return { dir: null, unsafe: true };
+  }
+  return { dir: rawSegment, unsafe: false };
+}
+
+function normalizeWinPathSegment(rawSegment: string): NormalizedSegment {
+  let cleaned = rawSegment.trim();
+  if (cleaned.length >= 2 && cleaned.startsWith('"') && cleaned.endsWith('"')) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (cleaned === '') {
+    return { dir: null, unsafe: false };
+  }
+  if (cleaned.includes('\0') || !path.win32.isAbsolute(cleaned)) {
+    return { dir: null, unsafe: true };
+  }
+  return { dir: cleaned, unsafe: false };
+}
+
+function normalizePathSegment(rawSegment: string, platform: string): NormalizedSegment {
+  return platform === 'win32'
+    ? normalizeWinPathSegment(rawSegment)
+    : normalizePosixPathSegment(rawSegment);
+}
+
+function scanPathForRtk(
+  env: NodeJS.ProcessEnv,
+  extensions: readonly string[],
+  platform: string,
+): PathScanResult {
+  const scannedDirs = new Set<string>();
+  const raw = getEnvValue(env, 'PATH', platform);
+  if (raw === undefined || raw === '') {
+    return { bin: null, safeOnPath: false, scannedDirs };
+  }
+  const delim = platform === 'win32' ? ';' : ':';
+  let hadUnsafePreceding = false;
+  for (const segment of raw.split(delim)) {
+    const parsed = normalizePathSegment(segment, platform);
+    if (parsed.dir === null) {
+      if (parsed.unsafe) {
+        hadUnsafePreceding = true;
+      }
+      continue;
+    }
+    const key = normalizeDirKey(parsed.dir, platform);
+    if (scannedDirs.has(key)) {
+      continue;
+    }
+    scannedDirs.add(key);
+    const match = findExecutableInDir(parsed.dir, extensions, platform);
+    if (match !== null) {
+      return { bin: match, safeOnPath: !hadUnsafePreceding, scannedDirs };
+    }
+  }
+  return { bin: null, safeOnPath: false, scannedDirs };
+}
 
 function resolveOverrideCandidate(
   env: NodeJS.ProcessEnv,
   config: AgyRtkConfig,
   extensions: readonly string[],
-  firstPathMatch: string | null,
+  pathScan: PathScanResult,
   platform: string,
-): OverrideResolution {
+): RtkResolveResult {
   const candidates: ReadonlyArray<{
     readonly source: 'RTK_BIN' | 'config.rtk_bin';
     readonly value: string;
@@ -254,7 +260,10 @@ function resolveOverrideCandidate(
       );
       continue;
     }
-    const onPath = firstPathMatch !== null && isSameBinaryPath(firstPathMatch, value, platform);
+    const onPath =
+      pathScan.safeOnPath &&
+      pathScan.bin !== null &&
+      isSameBinaryPath(pathScan.bin, value, platform);
     return {
       resolved: { bin: value, source, onPath },
       rejectedOverride: rejections.length > 0 ? rejections.join('; ') : null,
@@ -266,34 +275,20 @@ function resolveOverrideCandidate(
   };
 }
 
-function findFirstPathBinary(
-  pathEntries: readonly string[],
-  extensions: readonly string[],
-  platform: string,
-): string | null {
-  for (const dir of pathEntries) {
-    const match = findExecutableInDir(dir, extensions, platform);
-    if (match !== null) {
-      return match;
-    }
-  }
-  return null;
-}
-
 function collectFallbackDirs(env: NodeJS.ProcessEnv, platform: string): readonly string[] {
-  const home = env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir();
+  const home = resolveHomeDir(env, platform);
   const dirs = [path.join(home, '.cargo', 'bin'), path.join(home, '.local', 'bin')];
   if (platform !== 'win32') {
     dirs.push(...POSIX_SYSTEM_BIN_DIRS);
     return dirs;
   }
-  const localApp = getEnvValue(env, 'LOCALAPPDATA', platform)?.trim() ?? '';
-  if (localApp !== '') {
+  const localApp = resolveValidatedEnvDir(env, 'LOCALAPPDATA', platform);
+  if (localApp !== undefined) {
     dirs.push(path.join(localApp, 'cargo', 'bin'));
   }
   for (const varName of ['ProgramFiles', 'ProgramFiles(x86)']) {
-    const val = getEnvValue(env, varName, platform)?.trim() ?? '';
-    if (val !== '') {
+    const val = resolveValidatedEnvDir(env, varName, platform);
+    if (val !== undefined) {
       dirs.push(path.join(val, 'rtk'));
     }
   }
@@ -306,22 +301,27 @@ export function resolveRtkBinary(
   platform: string = process.platform,
 ): RtkResolveResult {
   const extensions = getExtensions(env, platform);
-  const pathEntries = getPathEntries(env, platform);
-  const firstPathMatch = findFirstPathBinary(pathEntries, extensions, platform);
+  const pathScan = scanPathForRtk(env, extensions, platform);
 
-  const override = resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform);
+  const override = resolveOverrideCandidate(env, config, extensions, pathScan, platform);
   if (override.resolved !== null) {
     return override;
   }
 
-  if (firstPathMatch !== null) {
+  if (pathScan.bin !== null) {
     return {
-      resolved: { bin: firstPathMatch, source: 'PATH', onPath: true },
+      resolved: { bin: pathScan.bin, source: 'PATH', onPath: pathScan.safeOnPath },
       rejectedOverride: override.rejectedOverride,
     };
   }
 
+  const seenFallback = new Set<string>(pathScan.scannedDirs);
   for (const dir of collectFallbackDirs(env, platform)) {
+    const key = normalizeDirKey(dir, platform);
+    if (seenFallback.has(key)) {
+      continue;
+    }
+    seenFallback.add(key);
     const match = findExecutableInDir(dir, extensions, platform);
     if (match !== null) {
       return {
@@ -334,6 +334,15 @@ export function resolveRtkBinary(
   return { resolved: null, rejectedOverride: override.rejectedOverride };
 }
 
+function isExecTimeout(err: ExecFileException, timeoutMs: number | undefined): boolean {
+  return (
+    err.killed === true &&
+    timeoutMs !== undefined &&
+    timeoutMs > 0 &&
+    err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+  );
+}
+
 function classifyExecOutcome(
   err: ExecFileException | null,
   timeoutMs: number | undefined,
@@ -343,12 +352,7 @@ function classifyExecOutcome(
   if (err === null) {
     return { exitCode: 0, signal: null, timedOut: false, spawnError: null, stdout, stderr };
   }
-  const timedOut =
-    err.killed === true &&
-    timeoutMs !== undefined &&
-    timeoutMs > 0 &&
-    err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-  if (timedOut) {
+  if (isExecTimeout(err, timeoutMs)) {
     return {
       exitCode: null,
       signal: err.signal ?? null,
@@ -400,11 +404,11 @@ export function execSubprocess(
         resolve(classifyExecOutcome(err, options.timeoutMs, stdout, stderr));
       });
       if (child.stdin !== null) {
-        child.stdin.on?.('error', () => undefined);
+        child.stdin.on('error', () => undefined);
         if (options.stdinText !== undefined) {
           child.stdin.write(options.stdinText);
         }
-        child.stdin.end?.();
+        child.stdin.end();
       }
     } catch (err) {
       resolve({
@@ -429,14 +433,25 @@ function isProbeTransientFailure(res: ExecSubprocessResult): boolean {
   return res.timedOut || res.spawnError !== null || res.signal !== null;
 }
 
+function normalizeVersion(stdout: string): string {
+  const firstLine = stdout.split(/\r?\n/, 1)[0] ?? '';
+  const cleaned = sanitizeTerminalText(firstLine).trim().replace(/^rtk\s+/i, '');
+  if (cleaned === '') {
+    return 'unknown';
+  }
+  return cleaned.length > MAX_VERSION_LENGTH ? cleaned.slice(0, MAX_VERSION_LENGTH) : cleaned;
+}
+
 async function probeTokenKillerFlags(
   bin: string,
   timeoutMs: number,
+  env: NodeJS.ProcessEnv | undefined,
 ): Promise<TokenKillerFlags | null> {
+  const probeOpts: ExecSubprocessOptions = { timeoutMs, ...(env !== undefined ? { env } : {}) };
   const [agyRes, rewriteRes, proxyRes] = await Promise.all([
-    execSubprocess(bin, ['hook', 'antigravity', '--help'], { timeoutMs }),
-    execSubprocess(bin, ['rewrite', '--help'], { timeoutMs }),
-    execSubprocess(bin, ['llm-proxy', '--help'], { timeoutMs }),
+    execSubprocess(bin, ['hook', 'antigravity', '--help'], probeOpts),
+    execSubprocess(bin, ['rewrite', '--help'], probeOpts),
+    execSubprocess(bin, ['llm-proxy', '--help'], probeOpts),
   ]);
   if ([agyRes, rewriteRes, proxyRes].some(isProbeTransientFailure)) {
     return null;
@@ -448,485 +463,84 @@ async function probeTokenKillerFlags(
   };
 }
 
+async function statBinaryFile(
+  bin: string,
+): Promise<{ readonly mtimeMs: number; readonly size: number } | null> {
+  try {
+    const st = await stat(bin);
+    return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function probeCapabilities(
+  bin: string,
+  probeCap: number,
+  options?: EnsureCapabilitiesOptions,
+): Promise<{ readonly version: string; readonly isRtkTokenKiller: boolean; readonly flags: TokenKillerFlags } | null> {
+  const wave1Timeout = remainingBudgetMs(probeCap, options?.deadlineMs);
+  if (wave1Timeout <= 0) {
+    return null;
+  }
+  const wave1Opts: ExecSubprocessOptions = {
+    timeoutMs: wave1Timeout,
+    ...(options?.env !== undefined ? { env: options.env } : {}),
+  };
+  const [verRes, gainRes] = await Promise.all([
+    execSubprocess(bin, ['--version'], wave1Opts),
+    execSubprocess(bin, ['gain', '--help'], wave1Opts),
+  ]);
+  if (isProbeTransientFailure(verRes) || isProbeTransientFailure(gainRes)) {
+    return null;
+  }
+  const isRtkTokenKiller = gainRes.exitCode === 0;
+  if (!isRtkTokenKiller) {
+    return {
+      version: normalizeVersion(verRes.stdout),
+      isRtkTokenKiller: false,
+      flags: { hasAntigravityHook: false, hasRewrite: false, hasLlmProxy: false },
+    };
+  }
+  const wave2Timeout = remainingBudgetMs(probeCap, options?.deadlineMs);
+  if (wave2Timeout <= 0) {
+    return null;
+  }
+  const flags = await probeTokenKillerFlags(bin, wave2Timeout, options?.env);
+  if (flags === null) {
+    return null;
+  }
+  return { version: normalizeVersion(verRes.stdout), isRtkTokenKiller: true, flags };
+}
+
 export async function ensureRtkCapabilities(
   dataDir: string,
   bin: string,
   timeoutMs: number,
+  options?: EnsureCapabilitiesOptions,
 ): Promise<RtkBinCapabilities | null> {
-  let mtimeMs: number;
-  let size: number;
-  try {
-    const st = await stat(bin);
-    if (!st.isFile()) {
-      return null;
-    }
-    mtimeMs = st.mtimeMs;
-    size = st.size;
-  } catch {
+  const fileStat = await statBinaryFile(bin);
+  if (fileStat === null) {
     return null;
   }
-
-  const cached = await readBinCache(dataDir, bin, { mtimeMs, size });
+  const cached = await readBinCache(dataDir, bin, fileStat);
   if (cached !== null) {
     return cached;
   }
-
-  const probeTimeout = Math.min(timeoutMs, PROBE_TIMEOUT_CAP_MS);
-  const verRes = await execSubprocess(bin, ['--version'], { timeoutMs: probeTimeout });
-  if (isProbeTransientFailure(verRes)) {
+  const probed = await probeCapabilities(bin, Math.min(timeoutMs, PROBE_TIMEOUT_CAP_MS), options);
+  if (probed === null) {
     return null;
   }
-  const version = verRes.stdout.trim().replace(/^rtk\s+/i, '') || 'unknown';
-
-  const gainRes = await execSubprocess(bin, ['gain', '--help'], { timeoutMs: probeTimeout });
-  if (isProbeTransientFailure(gainRes)) {
-    return null;
-  }
-  const isRtkTokenKiller = gainRes.exitCode === 0;
-  const flags = isRtkTokenKiller
-    ? await probeTokenKillerFlags(bin, probeTimeout)
-    : { hasAntigravityHook: false, hasRewrite: false, hasLlmProxy: false };
-  if (flags === null) {
-    return null;
-  }
-
   const caps: RtkBinCapabilities = {
     bin,
-    mtimeMs,
-    size,
-    version,
-    isRtkTokenKiller,
-    hasAntigravityHook: flags.hasAntigravityHook,
-    hasRewrite: flags.hasRewrite,
-    hasLlmProxy: flags.hasLlmProxy,
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    version: probed.version,
+    isRtkTokenKiller: probed.isRtkTokenKiller,
+    hasAntigravityHook: probed.flags.hasAntigravityHook,
+    hasRewrite: probed.flags.hasRewrite,
+    hasLlmProxy: probed.flags.hasLlmProxy,
   };
   await writeBinCache(dataDir, caps);
   return caps;
-}
-
-export function posixSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-export function applyOffPathShim(
-  rewritten: string,
-  resolved: ResolvedRtk,
-  config: AgyRtkConfig,
-  platform: string = process.platform,
-): ShimResult {
-  if (resolved.onPath) {
-    return { ok: true, command: rewritten };
-  }
-  if (platform === 'win32' || !config.off_path_shim) {
-    return { ok: false, reason: 'off-path-unshimmed' };
-  }
-  const quotedDir = posixSingleQuote(path.dirname(resolved.bin));
-  return { ok: true, command: `export PATH=${quotedDir}"\${PATH:+:\$PATH}"; ${rewritten}` };
-}
-
-export function stripBom(text: string): string {
-  return text.replace(/^\uFEFF+/, '');
-}
-
-function isValidDirectory(dir?: string): dir is string {
-  if (dir === undefined || dir.trim() === '') {
-    return false;
-  }
-  try {
-    return statSync(dir).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function makeAllowResponse(rewritten: string, params: RunPreToolRewriteParams): PreToolUseResponse {
-  const shimmed = applyOffPathShim(rewritten, params.resolved, params.config, params.platform);
-  if (!shimmed.ok) {
-    return {};
-  }
-  return {
-    decision: 'allow',
-    reason: REWRITE_ALLOW_REASON,
-    overwrite: { CommandLine: shimmed.command },
-  };
-}
-
-export function parseJsonObject(raw: string): Record<string, unknown> | null {
-  const cleaned = stripBom(raw).trim();
-  if (cleaned === '') {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(cleaned);
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-async function runAntigravityHook(
-  params: RunPreToolRewriteParams,
-  validCwd: string | undefined,
-): Promise<PreToolUseResponse> {
-  const res = await execSubprocess(params.resolved.bin, ['hook', 'antigravity'], {
-    stdinText: params.rawPayload,
-    timeoutMs: params.config.hook_timeout_ms,
-    cwd: validCwd,
-    env: params.env,
-  });
-  if (res.timedOut || res.spawnError !== null || res.exitCode !== 0) {
-    return {};
-  }
-  const parsed = parseJsonObject(res.stdout);
-  if (parsed === null) {
-    return {};
-  }
-  if (parsed['decision'] === 'deny') {
-    const rawReason = parsed['reason'];
-    const reason =
-      typeof rawReason === 'string' && rawReason.trim() !== ''
-        ? rawReason.trim()
-        : DEFAULT_DENY_REASON;
-    return { decision: 'deny', reason };
-  }
-  const overwrite = parsed['overwrite'];
-  if (!isPlainObject(overwrite) || typeof overwrite['CommandLine'] !== 'string') {
-    return {};
-  }
-  const rewritten = overwrite['CommandLine'].trim();
-  if (rewritten === '' || rewritten === params.commandLine) {
-    return {};
-  }
-  return makeAllowResponse(rewritten, params);
-}
-
-async function runFallbackRewrite(
-  params: RunPreToolRewriteParams,
-  validCwd: string | undefined,
-): Promise<PreToolUseResponse> {
-  if (params.commandLine.trimStart().startsWith('rtk ')) {
-    return {};
-  }
-  const res = await execSubprocess(params.resolved.bin, ['rewrite', '--', params.commandLine], {
-    timeoutMs: params.config.hook_timeout_ms,
-    cwd: validCwd,
-    env: params.env,
-  });
-  if (res.timedOut || res.spawnError !== null) {
-    return {};
-  }
-  if (res.exitCode === 2) {
-    const msg = res.stdout.trim();
-    return { decision: 'deny', reason: msg !== '' ? msg : DEFAULT_DENY_REASON };
-  }
-  if (res.exitCode !== 0 && res.exitCode !== 3) {
-    return {};
-  }
-  const rewritten = res.stdout.trim();
-  if (rewritten === '' || rewritten === params.commandLine) {
-    return {};
-  }
-  return makeAllowResponse(rewritten, params);
-}
-
-export async function runPreToolRewrite(
-  params: RunPreToolRewriteParams,
-): Promise<PreToolUseResponse> {
-  if (!params.caps.isRtkTokenKiller) {
-    return {};
-  }
-  const validCwd = isValidDirectory(params.cwd) ? params.cwd : undefined;
-  if (params.caps.hasAntigravityHook) {
-    return runAntigravityHook(params, validCwd);
-  }
-  if (params.caps.hasRewrite) {
-    return runFallbackRewrite(params, validCwd);
-  }
-  return {};
-}
-
-export function pickNonEmptyString(
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim() !== '') {
-      return val;
-    }
-  }
-  return undefined;
-}
-
-function extractCwd(parsed: Record<string, unknown>, args: Record<string, unknown>): string | undefined {
-  const fromArgs = pickNonEmptyString(args, ['Cwd', 'cwd']);
-  if (fromArgs !== undefined) {
-    return fromArgs;
-  }
-  const fromRoot = pickNonEmptyString(parsed, ['cwd']);
-  if (fromRoot !== undefined) {
-    return fromRoot;
-  }
-  const workspaces = parsed['workspacePaths'];
-  if (Array.isArray(workspaces) && typeof workspaces[0] === 'string' && workspaces[0].trim() !== '') {
-    return workspaces[0];
-  }
-  return undefined;
-}
-
-function extractToolArgs(toolCall: Record<string, unknown>): Record<string, unknown> | null {
-  if (isPlainObject(toolCall['args'])) {
-    return toolCall['args'];
-  }
-  return isPlainObject(toolCall['arguments']) ? toolCall['arguments'] : null;
-}
-
-type ParsedPreToolRequest = {
-  readonly commandLine: string;
-  readonly cwd: string | undefined;
-};
-
-function extractPreToolRequest(rawInput: string): ParsedPreToolRequest | null {
-  const parsed = parseJsonObject(rawInput);
-  if (parsed === null) {
-    return null;
-  }
-  const toolCall = parsed['toolCall'];
-  if (!isPlainObject(toolCall) || toolCall['name'] !== 'run_command') {
-    return null;
-  }
-  const rawArgs = extractToolArgs(toolCall);
-  if (rawArgs === null) {
-    return null;
-  }
-  const commandLine = pickNonEmptyString(rawArgs, ['CommandLine', 'command', 'cmd']);
-  if (commandLine === undefined) {
-    return null;
-  }
-  return { commandLine, cwd: extractCwd(parsed, rawArgs) };
-}
-
-export async function evaluatePreToolUse(
-  rawInput: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform,
-): Promise<PreToolUseResponse> {
-  try {
-    if (env['RTK_DISABLED'] === '1') {
-      return {};
-    }
-    const req = extractPreToolRequest(rawInput);
-    if (req === null) {
-      return {};
-    }
-    const dataDir = resolveDataDir(env);
-    const { config } = await loadConfig(dataDir);
-    if (!config.rewrite_enabled) {
-      return {};
-    }
-    const { resolved } = resolveRtkBinary(env, config, platform);
-    if (resolved === null) {
-      return {};
-    }
-    const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
-    if (caps === null) {
-      return {};
-    }
-    return await runPreToolRewrite({
-      rawPayload: stripBom(rawInput),
-      commandLine: req.commandLine,
-      cwd: req.cwd,
-      resolved,
-      caps,
-      config,
-      env,
-      platform,
-    });
-  } catch {
-    return {};
-  }
-}
-
-function addHttpSchemeIfMissing(raw: string): string {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
-}
-
-function parseLoopbackTarget(
-  env: NodeJS.ProcessEnv,
-): { readonly origin: string; readonly bind: string } | null {
-  const baseUrl = env['ANTHROPIC_BASE_URL']?.trim() ?? '';
-  const proxyBind = env['RTK_PROXY_BIND']?.trim() ?? '';
-  const raw = baseUrl !== '' ? baseUrl : proxyBind !== '' ? addHttpSchemeIfMissing(proxyBind) : '';
-  if (raw === '') {
-    return null;
-  }
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'http:' || url.port === '0') {
-    return null;
-  }
-  const host = url.hostname.toLowerCase();
-  if (!LOOPBACK_HOSTS.has(host)) {
-    return null;
-  }
-  const port = url.port !== '' ? url.port : '80';
-  const bindHost = host === '::1' ? '[::1]' : url.hostname;
-  return { origin: url.origin, bind: `${bindHost}:${port}` };
-}
-
-function hasRtkHeader(headers: Headers): boolean {
-  for (const name of ['x-rtk-proxy', 'x-service', 'server', 'x-powered-by']) {
-    if ((headers.get(name) ?? '').toLowerCase().includes('rtk')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isRtkProxyHealthResponse(res: Response, body: string): boolean {
-  if (!res.ok) {
-    return false;
-  }
-  const parsed = parseJsonObject(body);
-  if (parsed !== null) {
-    if (parsed['service'] === 'rtk-proxy') {
-      return true;
-    }
-    if (typeof parsed['service'] === 'string' && parsed['service'] !== '') {
-      return parsed['service'].toLowerCase().includes('rtk');
-    }
-    if (parsed['status'] === 'ok') {
-      return (
-        hasRtkHeader(res.headers) ||
-        Object.values(parsed).some((v) => typeof v === 'string' && v.toLowerCase().includes('rtk'))
-      );
-    }
-    return false;
-  }
-  return body.toLowerCase().includes('rtk');
-}
-
-type ProbeOutcome = 'healthy' | 'foreign_listener' | 'unreachable';
-
-async function probeProxyHealth(origin: string): Promise<ProbeOutcome> {
-  try {
-    const res = await fetch(`${origin}/health`, {
-      signal: AbortSignal.timeout(PROXY_HEALTH_TIMEOUT_MS),
-    });
-    const body = await res.text();
-    return isRtkProxyHealthResponse(res, body) ? 'healthy' : 'foreign_listener';
-  } catch {
-    return 'unreachable';
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-type SpawnTracker = {
-  readonly spawnError: () => string | null;
-  readonly earlyExitCode: () => number | null;
-};
-
-function spawnProxyProcess(
-  bin: string,
-  bind: string,
-  env: NodeJS.ProcessEnv,
-): { readonly ok: true; readonly tracker: SpawnTracker } | { readonly ok: false; readonly error: string } {
-  let spawnErr: string | null = null;
-  let exitCode: number | null = null;
-  try {
-    const child = spawn(bin, ['llm-proxy', 'start', '--bind', bind], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env,
-    });
-    child.on('error', (err) => {
-      spawnErr = formatErrorMessage(err);
-    });
-    child.on('exit', (code) => {
-      if (code !== null && code !== 0) {
-        exitCode = code;
-      }
-    });
-    child.unref();
-    return {
-      ok: true,
-      tracker: {
-        spawnError: () => spawnErr,
-        earlyExitCode: () => exitCode,
-      },
-    };
-  } catch (err) {
-    return { ok: false, error: formatErrorMessage(err) };
-  }
-}
-
-async function spawnAndPollProxy(
-  bin: string,
-  target: { readonly origin: string; readonly bind: string },
-  env: NodeJS.ProcessEnv,
-): Promise<ProxyHealthStatus> {
-  const started = spawnProxyProcess(bin, target.bind, env);
-  if (!started.ok) {
-    return { kind: 'start_failed', url: target.origin, error: started.error };
-  }
-
-  const deadline = Date.now() + PROXY_START_WAIT_MS;
-  while (true) {
-    const spawnErr = started.tracker.spawnError();
-    if (spawnErr !== null) {
-      return { kind: 'start_failed', url: target.origin, error: spawnErr };
-    }
-    const probe = await probeProxyHealth(target.origin);
-    if (probe === 'healthy') {
-      return { kind: 'started', url: target.origin };
-    }
-    if (probe === 'foreign_listener') {
-      return { kind: 'foreign_listener', url: target.origin };
-    }
-    const code = started.tracker.earlyExitCode();
-    if (code !== null) {
-      return {
-        kind: 'start_failed',
-        url: target.origin,
-        error: `rtk llm-proxy start exited with code ${code}`,
-      };
-    }
-    if (Date.now() >= deadline) {
-      return { kind: 'starting', url: target.origin };
-    }
-    await sleep(PROXY_POLL_INTERVAL_MS);
-  }
-}
-
-export async function checkLoopbackProxy(
-  env: NodeJS.ProcessEnv,
-  resolved: ResolvedRtk | null,
-  caps: RtkBinCapabilities | null,
-  options?: { readonly autoStart?: boolean | undefined },
-): Promise<ProxyHealthStatus> {
-  const target = parseLoopbackTarget(env);
-  if (target === null) {
-    return { kind: 'unconfigured' };
-  }
-  const initial = await probeProxyHealth(target.origin);
-  if (initial === 'healthy') {
-    return { kind: 'healthy', url: target.origin };
-  }
-  if (initial === 'foreign_listener') {
-    return { kind: 'foreign_listener', url: target.origin };
-  }
-  if (options?.autoStart === false || resolved === null || caps?.hasLlmProxy !== true) {
-    return { kind: 'start_failed', url: target.origin, error: 'not reachable' };
-  }
-  return spawnAndPollProxy(resolved.bin, target, env);
 }

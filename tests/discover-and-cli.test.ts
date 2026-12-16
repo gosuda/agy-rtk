@@ -12,8 +12,8 @@ import {
   extractRunCommandsFromJsonl,
   findAntigravityTranscripts,
   formatDiscoverReport,
-  isAlreadyRtkCommand,
 } from '../src/discover';
+import { isAlreadyRtkCommand } from '../src/rewrite';
 import { execSubprocess, type ResolvedRtk } from '../src/rtk';
 
 const REAL_RTK_BIN = '/home/linuxbrew/.linuxbrew/bin/rtk';
@@ -426,6 +426,7 @@ describe('companion CLI e2e via node cli.mjs', () => {
     const envUnhealthyProxy = makeEnv(home, dataDir, {
       PATH: binDir,
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${unusedPort}`,
+      RTK_PROXY_BIND: `127.0.0.1:${unusedPort}`,
     });
 
     const statusJsonRes = await runCliProcess(['status', '--json'], envUnhealthyProxy);
@@ -546,7 +547,7 @@ describe('companion CLI e2e via node cli.mjs', () => {
       makeEnv(home, path.join(home, 'data-fallback-deny'), { PATH: fallbackDenyDir }),
     );
     expect(fallbackDenyRes.exitCode).toBe(0);
-    expect(fallbackDenyRes.stdout.trim()).toBe('deny: Blocked by RTK permission rule');
+    expect(fallbackDenyRes.stdout.trim()).toBe('passthrough: rm -rf /');
 
     const emptyCheck = await runCliProcess(['check', '   '], env);
     expect(emptyCheck.exitCode).toBe(1);

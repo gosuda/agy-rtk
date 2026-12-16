@@ -1,8 +1,9 @@
 import { readdir, readFile, stat, type Dirent } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import * as path from 'node:path';
 import type { AgyRtkConfig, RtkBinCapabilities } from './config';
-import { runPreToolRewrite, stripBom, type ResolvedRtk } from './rtk';
+import { isAlreadyRtkCommand, runPreToolRewrite } from './rewrite';
+import type { ResolvedRtk } from './rtk';
+import { isPlainObject, resolveHomeDir, stripBom, SURFACE_DIRS } from './shared';
 
 export type MissedCommandEntry = {
   readonly command: string;
@@ -28,18 +29,9 @@ export type DiscoverOptions = {
   readonly env?: NodeJS.ProcessEnv | undefined;
 };
 
-const SURFACE_DIRS = ['antigravity-cli', 'antigravity', 'antigravity-ide'] as const;
 const COMMAND_ARG_KEYS = ['CommandLine', 'command', 'cmd'] as const;
 const MAX_WALK_DEPTH = 12;
 const MIN_CANDIDATE_CHECKS = 60;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -77,7 +69,7 @@ async function collectSurfaceTranscripts(brainDir: string): Promise<readonly str
 export async function findAntigravityTranscripts(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<readonly string[]> {
-  const home = env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir();
+  const home = resolveHomeDir(env);
   const perSurface = await Promise.all(
     SURFACE_DIRS.map((surface) =>
       collectSurfaceTranscripts(path.join(home, '.gemini', surface, 'brain')),
@@ -171,14 +163,6 @@ export function extractRunCommandsFromJsonl(content: string): readonly string[] 
   return out;
 }
 
-const POSIX_PATH_SHIM_RE =
-  /^export\s+PATH=(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^;'"\s]+)+;\s*rtk\s+/;
-
-export function isAlreadyRtkCommand(command: string): boolean {
-  const trimmed = command.trim();
-  return trimmed.startsWith('rtk ') || POSIX_PATH_SHIM_RE.test(trimmed);
-}
-
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 
 async function readTranscriptText(filePath: string): Promise<string | null> {
@@ -237,15 +221,7 @@ function compareMissedEntries(a: MissedCommandEntry, b: MissedCommandEntry): num
 }
 
 async function probeCandidateRewrite(command: string, options: DiscoverOptions): Promise<string | null> {
-  const rawPayload = JSON.stringify({
-    hookEventName: 'PreToolUse',
-    toolCall: {
-      name: 'run_command',
-      args: { CommandLine: command },
-    },
-  });
   const res = await runPreToolRewrite({
-    rawPayload,
     commandLine: command,
     resolved: { ...options.resolved, onPath: true },
     caps: options.caps,
