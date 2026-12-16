@@ -13,6 +13,9 @@ declare namespace NodeJS {
   interface ReadableStream {
     readonly isTTY?: boolean | undefined;
     setEncoding?(encoding: string): this;
+    on(event: "data", listener: (chunk: Buffer | string) => void): this;
+    on(event: "end", listener: () => void): this;
+    on(event: "error", listener: (err: Error) => void): this;
     on(event: string, listener: (...args: readonly unknown[]) => void): this;
     read?(): string | Buffer | null;
     [Symbol.asyncIterator](): AsyncIterableIterator<string | Buffer>;
@@ -22,6 +25,7 @@ declare namespace NodeJS {
     readonly isTTY?: boolean | undefined;
     write(chunk: string | Uint8Array, encoding?: string, cb?: () => void): boolean;
     end?(cb?: () => void): void;
+    on?(event: "error", listener: (err: Error) => void): this;
   }
 
   interface Process {
@@ -33,6 +37,7 @@ declare namespace NodeJS {
     exitCode: number | string | undefined;
     cwd(): string;
     exit(code?: number): never;
+    kill(pid: number, signal?: string | number): boolean;
     readonly stdin: ReadableStream;
     readonly stdout: WritableStream;
     readonly stderr: WritableStream;
@@ -165,6 +170,7 @@ declare module "node:fs" {
   export function existsSync(path: string): boolean;
   export function statSync(path: string): Stats;
   export function accessSync(path: string, mode?: number): void;
+  export function realpathSync(path: string): string;
 }
 
 declare module "node:fs/promises" {
@@ -237,6 +243,17 @@ declare module "node:fs/promises" {
 }
 
 declare module "node:path" {
+  export interface PlatformPath {
+    readonly delimiter: string;
+    readonly sep: string;
+    resolve(...paths: readonly string[]): string;
+    join(...paths: readonly string[]): string;
+    dirname(path: string): string;
+    basename(path: string, suffix?: string): string;
+    isAbsolute(path: string): boolean;
+  }
+  export const posix: PlatformPath;
+  export const win32: PlatformPath;
   export const delimiter: string;
   export const sep: string;
   export function resolve(...paths: readonly string[]): string;
@@ -244,6 +261,11 @@ declare module "node:path" {
   export function dirname(path: string): string;
   export function basename(path: string, suffix?: string): string;
   export function isAbsolute(path: string): boolean;
+}
+
+declare module "node:url" {
+  export function fileURLToPath(url: string | URL): string;
+  export function pathToFileURL(path: string): URL;
 }
 
 declare module "node:os" {
@@ -272,6 +294,7 @@ declare module "node:child_process" {
     timeout?: number | undefined;
     maxBuffer?: number | undefined;
     signal?: AbortSignal | undefined;
+    windowsHide?: boolean | undefined;
   }
 
   export interface SpawnOptions {
@@ -282,6 +305,7 @@ declare module "node:child_process" {
     shell?: boolean | string | undefined;
     timeout?: number | undefined;
     signal?: AbortSignal | undefined;
+    windowsHide?: boolean | undefined;
   }
 
   export interface ChildProcess {
@@ -292,6 +316,7 @@ declare module "node:child_process" {
     readonly exitCode: number | null;
     readonly killed: boolean;
     kill(signal?: string | number): boolean;
+    unref(): void;
     on(event: "close", listener: (code: number | null, signal: string | null) => void): this;
     on(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
     on(event: "error", listener: (err: Error) => void): this;
@@ -336,6 +361,8 @@ declare module "node:http" {
       statusCode: number,
       headers?: Record<string, string | number | readonly string[]>,
     ): this;
+    end(cb?: () => void): this;
+    end(chunk: string | Uint8Array, cb?: () => void): this;
     end(chunk?: string | Uint8Array, encoding?: string, cb?: () => void): this;
   }
 
