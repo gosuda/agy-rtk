@@ -23,9 +23,17 @@ declare module "bun:test" {
     toMatchObject(expected: Record<string, unknown>): void;
   }
 
+  export interface TestFn {
+    (name: string, fn: () => void | Promise<void>, timeout?: number): void;
+    skip(name: string, fn: () => void | Promise<void>, timeout?: number): void;
+    skipIf(
+      condition: boolean,
+    ): (name: string, fn: () => void | Promise<void>, timeout?: number) => void;
+  }
+
   export function describe(name: string, fn: () => void | Promise<void>): void;
-  export function test(name: string, fn: () => void | Promise<void>, timeout?: number): void;
-  export function it(name: string, fn: () => void | Promise<void>, timeout?: number): void;
+  export const test: TestFn;
+  export const it: TestFn;
   export function beforeAll(fn: () => void | Promise<void>): void;
   export function beforeEach(fn: () => void | Promise<void>): void;
   export function afterEach(fn: () => void | Promise<void>): void;

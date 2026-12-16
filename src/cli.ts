@@ -1,12 +1,8 @@
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   CONFIG_KEYS,
   executeConfigAction,
   loadConfig,
-  PLUGIN_NAME,
   resolveDataDir,
   type AgyRtkConfig,
   type RtkBinCapabilities,
@@ -15,15 +11,24 @@ import {
   discoverMissedSavings,
   findAntigravityTranscripts,
   formatDiscoverReport,
+  MAX_DISCOVER_LIMIT,
 } from './discover';
+import { checkLoopbackProxy, type ProxyHealthStatus } from './proxy';
+import { canExecuteRewrite, evaluatePreToolCommand } from './rewrite';
 import {
-  checkLoopbackProxy,
   ensureRtkCapabilities,
-  evaluatePreToolUse,
   resolveRtkBinary,
-  type ProxyHealthStatus,
   type ResolvedRtk,
 } from './rtk';
+import {
+  formatErrorMessage,
+  getErrorCode,
+  HOOK_BUDGET_MS,
+  isMainModule,
+  PLUGIN_NAME,
+  PLUGIN_VERSION,
+  sanitizeTerminalText,
+} from './shared';
 
 export type CliResult = {
   readonly exitCode: number;
@@ -33,7 +38,6 @@ export type CliResult = {
 
 export type ForwardStdioMode = 'capture' | 'inherit';
 
-const PLUGIN_VERSION = '0.1.0';
 const DEFAULT_DISCOVER_LIMIT = 20;
 
 const USAGE_TEXT = [
@@ -49,7 +53,7 @@ const USAGE_TEXT = [
   '  check <command...>               Dry-run PreToolUse rewrite check for a command',
   '  recall <args...>                 Forward arguments to rtk recall',
   '  discover [options]               Scan Antigravity transcripts for missed rtk rewrites',
-  '    --limit <n>                    Maximum entries to display (default: 20)',
+  `    --limit <n>                    Maximum entries to display (default: 20, max: ${MAX_DISCOVER_LIMIT})`,
   '    --transcript <path>            Explicit transcript JSONL file (repeatable)',
   '    --json                         Emit machine-readable JSON',
 ].join('\n') + '\n';
@@ -57,14 +61,17 @@ const USAGE_TEXT = [
 function isDoctorHealthy(
   resolved: ResolvedRtk | null,
   caps: RtkBinCapabilities | null,
+  rejectedOverride: string | null,
+  config: AgyRtkConfig,
   issues: readonly string[],
+  proxy: ProxyHealthStatus,
+  platform: string,
 ): boolean {
   return (
-    resolved !== null &&
-    caps !== null &&
-    caps.isRtkTokenKiller &&
-    (caps.hasAntigravityHook || caps.hasRewrite) &&
-    issues.length === 0
+    canExecuteRewrite(resolved, caps, config, platform) &&
+    rejectedOverride === null &&
+    issues.length === 0 &&
+    proxy.kind !== 'foreign_listener'
   );
 }
 
@@ -73,15 +80,15 @@ function formatProxyLine(proxy: ProxyHealthStatus): string {
     case 'unconfigured':
       return 'unconfigured';
     case 'healthy':
-      return `healthy (${proxy.url})`;
+      return `healthy (${sanitizeTerminalText(proxy.url)})`;
     case 'started':
-      return `started (${proxy.url})`;
+      return `started (${sanitizeTerminalText(proxy.url)})`;
     case 'starting':
-      return `starting (${proxy.url})`;
+      return `starting (${sanitizeTerminalText(proxy.url)})`;
     case 'foreign_listener':
-      return `foreign_listener (${proxy.url})`;
+      return `foreign_listener (${sanitizeTerminalText(proxy.url)})`;
     case 'start_failed':
-      return `start_failed (${proxy.url}: ${proxy.error})`;
+      return `start_failed (${sanitizeTerminalText(proxy.url)}: ${sanitizeTerminalText(proxy.error)})`;
   }
 }
 
@@ -109,7 +116,7 @@ function formatStatusText(params: {
 }): string {
   const lines: string[] = [
     `${PLUGIN_NAME} ${PLUGIN_VERSION} (${params.healthy ? 'healthy' : 'unhealthy'})`,
-    `dataDir: ${params.dataDir}`,
+    `dataDir: ${sanitizeTerminalText(params.dataDir)}`,
     'config:',
   ];
   for (const key of CONFIG_KEYS) {
@@ -120,7 +127,7 @@ function formatStatusText(params: {
   } else {
     lines.push('  issues:');
     for (const issue of params.issues) {
-      lines.push(`    - ${issue}`);
+      lines.push(`    - ${sanitizeTerminalText(issue)}`);
     }
   }
   lines.push('rtk:');
@@ -128,12 +135,14 @@ function formatStatusText(params: {
     lines.push('  bin: not found');
   } else {
     lines.push(
-      `  bin: ${params.resolved.bin} (source: ${params.resolved.source}, onPath: ${params.resolved.onPath})`,
+      `  bin: ${sanitizeTerminalText(params.resolved.bin)} (source: ${params.resolved.source}, onPath: ${params.resolved.onPath})`,
     );
   }
-  lines.push(`  version: ${params.caps?.version ?? 'unknown'}`);
+  lines.push(`  version: ${params.caps !== null ? sanitizeTerminalText(params.caps.version) : 'unknown'}`);
   lines.push(`  capabilities: ${formatCapabilitiesLine(params.caps)}`);
-  lines.push(`  rejectedOverride: ${params.rejectedOverride ?? 'none'}`);
+  lines.push(
+    `  rejectedOverride: ${params.rejectedOverride !== null ? sanitizeTerminalText(params.rejectedOverride) : 'none'}`,
+  );
   lines.push(`proxy: ${formatProxyLine(params.proxy)}`);
   return `${lines.join('\n')}\n`;
 }
@@ -144,25 +153,25 @@ async function runStatusOrDoctor(
   env: NodeJS.ProcessEnv,
   platform: string,
 ): Promise<CliResult> {
-  let jsonOutput = false;
   for (const arg of args) {
-    if (arg === '--json') {
-      jsonOutput = true;
-    } else {
+    if (arg !== '--json') {
       return { exitCode: 1, stdout: '', stderr: `Unknown option for ${command}: ${arg}\n` };
     }
   }
-
-  const dataDir = resolveDataDir(env);
-  const { config, issues } = await loadConfig(dataDir);
+  const jsonOutput = args.length > 0;
+  const deadlineMs = performance.now() + HOOK_BUDGET_MS;
+  const dataDir = resolveDataDir(env, platform);
+  const { config, issues } = await loadConfig(dataDir, platform);
   const { resolved, rejectedOverride } = resolveRtkBinary(env, config, platform);
-  const caps =
-    resolved !== null
-      ? await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms)
-      : null;
-  const proxy = await checkLoopbackProxy(env, resolved, caps, { autoStart: false });
-  const healthy = isDoctorHealthy(resolved, caps, issues);
 
+  const [caps, proxy] = await Promise.all([
+    resolved !== null
+      ? ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms, { env, deadlineMs })
+      : Promise.resolve(null),
+    checkLoopbackProxy(env, resolved, null, { autoStart: false, platform, deadlineMs }),
+  ]);
+
+  const healthy = isDoctorHealthy(resolved, caps, rejectedOverride, config, issues, proxy, platform);
   const stdout = jsonOutput
     ? `${JSON.stringify(
         {
@@ -193,7 +202,11 @@ async function runStatusOrDoctor(
   return { exitCode, stdout, stderr: '' };
 }
 
-async function runConfigCommand(args: readonly string[], env: NodeJS.ProcessEnv): Promise<CliResult> {
+async function runConfigCommand(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  platform: string,
+): Promise<CliResult> {
   const sub = args[0];
   if (sub !== 'get' && sub !== 'set' && sub !== 'reset') {
     return {
@@ -210,7 +223,7 @@ async function runConfigCommand(args: readonly string[], env: NodeJS.ProcessEnv)
       stderr: `Unexpected argument for config ${sub}: ${args[maxArgs] ?? ''}\n`,
     };
   }
-  const result = await executeConfigAction(resolveDataDir(env), sub, args[1], args[2]);
+  const result = await executeConfigAction(resolveDataDir(env, platform), sub, args[1], args[2], platform);
   return result.ok
     ? { exitCode: 0, stdout: `${result.text}\n`, stderr: '' }
     : { exitCode: 1, stdout: '', stderr: `${result.text}\n` };
@@ -228,15 +241,16 @@ async function resolveUsableRtk(
 ): Promise<UsableRtkResult> {
   const { resolved, rejectedOverride } = resolveRtkBinary(env, config, platform);
   if (resolved === null) {
-    const detail = rejectedOverride !== null ? ` (${rejectedOverride})` : '';
+    const detail = rejectedOverride !== null ? ` (${sanitizeTerminalText(rejectedOverride)})` : '';
     return { ok: false, message: `rtk binary not found${detail}` };
   }
-  const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
+  const safeBin = sanitizeTerminalText(resolved.bin);
+  const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms, { env });
   if (caps === null) {
-    return { ok: false, message: `failed to probe rtk binary at ${resolved.bin}` };
+    return { ok: false, message: `failed to probe rtk binary at ${safeBin}` };
   }
   if (!caps.isRtkTokenKiller) {
-    return { ok: false, message: `${resolved.bin} is not Rust Token Killer (rtk gain --help failed)` };
+    return { ok: false, message: `${safeBin} is not Rust Token Killer (rtk gain --help failed)` };
   }
   return { ok: true, resolved, caps };
 }
@@ -303,11 +317,10 @@ function spawnForwardedSubcommand(
         });
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       finish({
         exitCode: 1,
         stdout: '',
-        stderr: `failed to run rtk ${subcommand}: ${msg}\n`,
+        stderr: `failed to run rtk ${subcommand}: ${formatErrorMessage(err)}\n`,
       });
     }
   });
@@ -323,8 +336,8 @@ async function forwardRtkSubcommand(
   if (subcommand === 'recall' && args.length === 0) {
     return { exitCode: 1, stdout: '', stderr: 'Usage: agy-rtk recall <args...>\n' };
   }
-  const dataDir = resolveDataDir(env);
-  const { config } = await loadConfig(dataDir);
+  const dataDir = resolveDataDir(env, platform);
+  const { config } = await loadConfig(dataDir, platform);
   const rtk = await resolveUsableRtk(dataDir, env, config, platform);
   if (!rtk.ok) {
     return { exitCode: 1, stdout: '', stderr: `${rtk.message}\n` };
@@ -341,14 +354,7 @@ async function runCheckCommand(
   if (command === '') {
     return { exitCode: 1, stdout: '', stderr: 'Usage: agy-rtk check <command...>\n' };
   }
-  const rawPayload = JSON.stringify({
-    hookEventName: 'PreToolUse',
-    toolCall: {
-      name: 'run_command',
-      args: { CommandLine: command },
-    },
-  });
-  const res = await evaluatePreToolUse(rawPayload, env, platform);
+  const res = await evaluatePreToolCommand(command, undefined, env, platform);
   if ('decision' in res && res.decision === 'deny') {
     return { exitCode: 0, stdout: `deny: ${res.reason}\n`, stderr: '' };
   }
@@ -359,112 +365,80 @@ async function runCheckCommand(
 }
 
 type DiscoverFlags = {
-  limit: number;
-  readonly transcripts: string[];
-  json: boolean;
+  readonly limit: number;
+  readonly transcripts: readonly string[];
+  readonly json: boolean;
 };
-
-type OptionReadResult =
-  | { readonly ok: true; readonly value: string; readonly nextIndex: number }
-  | { readonly ok: false; readonly error: string };
-
-function readFlagValue(args: readonly string[], index: number, flag: string): OptionReadResult {
-  const current = args[index] ?? '';
-  const prefix = `${flag}=`;
-  if (current.startsWith(prefix)) {
-    return { ok: true, value: current.slice(prefix.length), nextIndex: index + 1 };
-  }
-  const nextVal = args[index + 1];
-  if (nextVal === undefined) {
-    return { ok: false, error: `Missing value for ${flag}` };
-  }
-  return { ok: true, value: nextVal, nextIndex: index + 2 };
-}
-
-function parsePositiveInt(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return null;
-  }
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-}
-
-type DiscoverArgStep =
-  | { readonly ok: true; readonly nextIndex: number }
-  | { readonly ok: false; readonly error: string };
-
-function applyLimitFlag(
-  args: readonly string[],
-  index: number,
-  state: DiscoverFlags,
-): DiscoverArgStep {
-  const val = readFlagValue(args, index, '--limit');
-  if (!val.ok) {
-    return val;
-  }
-  const parsed = parsePositiveInt(val.value);
-  if (parsed === null) {
-    return { ok: false, error: `Invalid --limit value: ${val.value}` };
-  }
-  state.limit = parsed;
-  return { ok: true, nextIndex: val.nextIndex };
-}
-
-function applyTranscriptFlag(
-  args: readonly string[],
-  index: number,
-  state: DiscoverFlags,
-): DiscoverArgStep {
-  const val = readFlagValue(args, index, '--transcript');
-  if (!val.ok) {
-    return val;
-  }
-  if (val.value.trim() === '') {
-    return { ok: false, error: 'Invalid --transcript value: path cannot be empty' };
-  }
-  state.transcripts.push(val.value);
-  return { ok: true, nextIndex: val.nextIndex };
-}
-
-function applyDiscoverArg(
-  args: readonly string[],
-  index: number,
-  state: DiscoverFlags,
-): DiscoverArgStep {
-  const arg = args[index] ?? '';
-  if (arg === '--json') {
-    state.json = true;
-    return { ok: true, nextIndex: index + 1 };
-  }
-  if (arg === '--limit' || arg.startsWith('--limit=')) {
-    return applyLimitFlag(args, index, state);
-  }
-  if (arg === '--transcript' || arg.startsWith('--transcript=')) {
-    return applyTranscriptFlag(args, index, state);
-  }
-  return { ok: false, error: `Unknown argument for discover: ${arg}` };
-}
 
 type DiscoverParseResult =
   | { readonly ok: true; readonly flags: DiscoverFlags }
   | { readonly ok: false; readonly error: string };
 
-function parseDiscoverFlags(args: readonly string[]): DiscoverParseResult {
-  const state: DiscoverFlags = {
-    limit: DEFAULT_DISCOVER_LIMIT,
-    transcripts: [],
-    json: false,
-  };
-  let index = 0;
-  while (index < args.length) {
-    const step = applyDiscoverArg(args, index, state);
-    if (!step.ok) {
-      return step;
+type FlagPairRead =
+  | { readonly ok: true; readonly name: '--limit' | '--transcript'; readonly value: string; readonly step: number }
+  | { readonly ok: false; readonly error: string };
+
+function readDiscoverFlagPair(
+  arg: string,
+  nextArg: string | undefined,
+): FlagPairRead | null {
+  for (const name of ['--limit', '--transcript'] as const) {
+    if (arg === name) {
+      return nextArg === undefined
+        ? { ok: false, error: `Missing value for ${name}` }
+        : { ok: true, name, value: nextArg, step: 1 };
     }
-    index = step.nextIndex;
+    if (arg.startsWith(`${name}=`)) {
+      return { ok: true, name, value: arg.slice(name.length + 1), step: 0 };
+    }
   }
-  return { ok: true, flags: state };
+  return null;
+}
+
+function parseDiscoverLimit(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= MAX_DISCOVER_LIMIT ? parsed : null;
+}
+
+function parseDiscoverFlags(args: readonly string[]): DiscoverParseResult {
+  let limit = DEFAULT_DISCOVER_LIMIT;
+  const transcripts: string[] = [];
+  let json = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? '';
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    const flag = readDiscoverFlagPair(arg, args[i + 1]);
+    if (flag === null) {
+      return { ok: false, error: `Unknown argument for discover: ${arg}` };
+    }
+    if (!flag.ok) {
+      return flag;
+    }
+    i += flag.step;
+    if (flag.name === '--limit') {
+      const parsed = parseDiscoverLimit(flag.value);
+      if (parsed === null) {
+        return {
+          ok: false,
+          error: `Invalid --limit value: ${flag.value} (expected integer in 1..${MAX_DISCOVER_LIMIT})`,
+        };
+      }
+      limit = parsed;
+      continue;
+    }
+    if (flag.value.trim() === '') {
+      return { ok: false, error: 'Invalid --transcript value: path cannot be empty' };
+    }
+    transcripts.push(flag.value);
+  }
+  return { ok: true, flags: { limit, transcripts, json } };
 }
 
 async function runDiscoverCommand(
@@ -476,16 +450,23 @@ async function runDiscoverCommand(
   if (!parsedFlags.ok) {
     return { exitCode: 1, stdout: '', stderr: `${parsedFlags.error}\n` };
   }
-  const dataDir = resolveDataDir(env);
-  const { config } = await loadConfig(dataDir);
+  const dataDir = resolveDataDir(env, platform);
+  const { config } = await loadConfig(dataDir, platform);
   const rtk = await resolveUsableRtk(dataDir, env, config, platform);
   if (!rtk.ok) {
     return { exitCode: 1, stdout: '', stderr: `${rtk.message}\n` };
   }
+  if (!rtk.caps.hasAntigravityHook && !rtk.caps.hasRewrite) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `rtk (${sanitizeTerminalText(rtk.caps.version)}) at ${sanitizeTerminalText(rtk.resolved.bin)} lacks hook antigravity and rewrite; upgrade rtk to run discover\n`,
+    };
+  }
   const transcriptPaths =
     parsedFlags.flags.transcripts.length > 0
       ? parsedFlags.flags.transcripts
-      : await findAntigravityTranscripts(env);
+      : await findAntigravityTranscripts(env, platform);
 
   const report = await discoverMissedSavings({
     transcriptPaths,
@@ -494,6 +475,7 @@ async function runDiscoverCommand(
     config,
     limit: parsedFlags.flags.limit,
     env,
+    platform,
   });
 
   const stdout = parsedFlags.flags.json
@@ -513,7 +495,7 @@ type SubcommandHandler = (
 const COMMAND_HANDLERS: ReadonlyMap<string, SubcommandHandler> = new Map<string, SubcommandHandler>([
   ['status', (args, env, platform) => runStatusOrDoctor('status', args, env, platform)],
   ['doctor', (args, env, platform) => runStatusOrDoctor('doctor', args, env, platform)],
-  ['config', (args, env) => runConfigCommand(args, env)],
+  ['config', (args, env, platform) => runConfigCommand(args, env, platform)],
   ['gain', (args, env, platform, stdioMode) => forwardRtkSubcommand('gain', args, env, platform, stdioMode)],
   ['recall', (args, env, platform, stdioMode) => forwardRtkSubcommand('recall', args, env, platform, stdioMode)],
   ['check', (args, env, platform) => runCheckCommand(args, env, platform)],
@@ -537,19 +519,13 @@ export async function runCli(
   return handler(argv.slice(1), env, platform, stdioMode);
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined || entry === '') {
-    return false;
-  }
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path.resolve(entry));
-  } catch {
-    return false;
-  }
-}
-
 async function main(): Promise<void> {
+  process.stdout.on('error', (err) => {
+    if (getErrorCode(err) === 'EPIPE') {
+      process.exit(0);
+    }
+    process.exit(1);
+  });
   try {
     const res = await runCli(process.argv.slice(2), process.env, process.platform, 'inherit');
     if (res.stdout !== '') {
@@ -560,12 +536,11 @@ async function main(): Promise<void> {
     }
     process.exitCode = res.exitCode;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`agy-rtk error: ${msg}\n`, 'utf8');
+    process.stderr.write(`agy-rtk error: ${formatErrorMessage(err)}\n`, 'utf8');
     process.exitCode = 1;
   }
 }
 
-if (isMainModule()) {
+if (isMainModule(import.meta.url)) {
   void main();
 }

@@ -1,5 +1,6 @@
 .outline/
 node_modules/
+/tasks/
 *.tmp.*
 *.lock
 .DS_Store

@@ -1,7 +1,0 @@
-{"id":"CEO-01","description":"Create standalone agy-rtk plugin repository delegating to rtk CLI with zero rules files and read-only reference rtk","phase":"CEO"}
-{"id":"DES-01","description":"Define Antigravity plugin manifest, SessionStart and PreToolUse hooks.json, square SVG logo, and on-demand /rtk and /rtk-gain skills","phase":"DES"}
-{"id":"DX-01","description":"Provide zero-dependency Bun-built Node ESM bundles, offline TypeScript 7.0.2 verification script, and Antigravity transcript discover CLI","phase":"DX"}
-{"id":"ENG-01","description":"Implement lock-safe atomic $PLUGIN_DATA config store and stat-keyed rtk binary capability cache","phase":"ENG"}
-{"id":"ENG-02","description":"Implement GUI-safe rtk binary resolver, PreToolUse rewrite delegate with POSIX off-PATH shim, and SessionStart health, proxy, and awareness handler","phase":"ENG"}
-{"id":"ENG-03","description":"Implement companion CLI (status, doctor, config, gain, check, recall, discover) and Antigravity transcript.jsonl missed-savings scanner","phase":"ENG"}
-{"id":"ENG-04","description":"Write RED-to-GREEN behavioral and subprocess e2e test suite and clear verify.sh, simplify, and independent review gates","phase":"ENG"}

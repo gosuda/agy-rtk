@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ $# -gt 1 ]] || [[ $# -eq 1 && -z "$1" ]]; then
   echo "Usage: $0 [out_dir]" >&2
   exit 2
@@ -11,11 +11,11 @@ if [[ $# -eq 1 ]]; then
   out_dir=$(cd -- "$1" && pwd)
 else
   out_dir="$root/dist"
-  rm -rf "$out_dir"
-  mkdir -p "$out_dir"
+  rm -rf -- "$out_dir"
+  mkdir -p -- "$out_dir"
 fi
 
-cd "$root"
+cd -- "$root"
 
 for entry in hook cli; do
   rm -f -- "${out_dir}/${entry}.mjs"
