@@ -9,7 +9,14 @@
 - `rtk` `1.3.0+` (or `>= 0.25.0` via `rtk rewrite` fallback)
 - `bun` (for building bundles and running verification)
 
-## Build, validate, and install
+## Install
+
+```bash
+agy plugin install https://github.com/gosuda/rtk-agy
+```
+```
+
+## Development
 
 Build the ESM bundles, run the full offline verification gate, validate the plugin strictly, and install it from a local checkout:
 
