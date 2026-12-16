@@ -12,7 +12,7 @@
 ## Install
 
 ```bash
-agy plugin install https://github.com/gosuda/rtk-agy
+agy plugin install https://github.com/gosuda/agy-rtk
 ```
 
 ## Development
