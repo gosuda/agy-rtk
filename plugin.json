@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-rtk",
+  "displayName": "RTK Token Killer",
+  "version": "0.1.0",
+  "description": "Transparent RTK command rewriting, session health checks, and token-savings diagnostics for Antigravity without rules files.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/rtk status",
+    "/rtk-gain",
+    "/rtk discover"
+  ],
+  "author": {
+    "name": "gosuda",
+    "url": "https://github.com/gosuda"
+  },
+  "homepage": "https://github.com/gosuda/agy-rtk",
+  "repository": "https://github.com/gosuda/agy-rtk",
+  "license": "Apache-2.0",
+  "keywords": [
+    "rtk",
+    "token-savings",
+    "cli-proxy",
+    "hooks",
+    "compression"
+  ]
+}
