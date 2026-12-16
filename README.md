@@ -47,13 +47,13 @@ Capability probing verifies `rtk gain --help` on that binary. On non-Token-Kille
 
 When `rtk` does not resolve first on `PATH` on POSIX and `off_path_shim` is `true`, `PreToolUse` prepends `export PATH='<dir>'"${PATH:+:$PATH}"; ` to the rewritten command so execution invokes the resolved binary without editing shell profiles. On Windows, or when `off_path_shim` is `false`, off-`PATH` or shadowed rewrites defer with `{}` so the raw command runs unchanged.
 
-Probe results are cached by `{ bin, mtimeMs, size }` in `$PLUGIN_DATA/bin-cache.json`. Hooks fail open with `{}` on timeouts, malformed stdin, or `RTK_DISABLED=1`. Pass `rtk bypass <cmd>` or `RTK_DISABLED=1 <cmd>` when you need unfiltered output.
+Probe results are cached by `{ bin, mtimeMs, size }` in `$PLUGIN_DATA/bin-cache.json`. Both `PreToolUse` and `SessionStart` fail open with `{}` on timeouts, malformed stdin, or `RTK_DISABLED=1` (skipping all probes, notices, and proxy auto-start). Pass `rtk bypass <cmd>` or `RTK_DISABLED=1 <cmd>` when you need unfiltered output.
 
 ### Honest awareness and permissions
 
 `SessionStart` enforces `honest_awareness`:
 
-- Actionable binary issues and loopback `rtk-proxy` notices (when `ANTHROPIC_BASE_URL` or `RTK_PROXY_BIND` points to HTTP loopback) emit zero-token `user_markdown` messages (`systemMessage: ""`) only when `session_health` is `true`.
+- Actionable binary issues and loopback `rtk-proxy` notices emit zero-token `user_markdown` messages (`systemMessage: ""`) when `session_health` is `true` and `RTK_DISABLED` is not `1`. Proxy `foreign_listener` warnings and `rtk llm-proxy start` auto-start apply only when `RTK_PROXY_BIND` is set or matches a loopback `ANTHROPIC_BASE_URL`.
 - Agent `systemMessage` awareness is injected only when `session_awareness` and `rewrite_enabled` are `true`, `RTK_DISABLED` is not `1`, `rtk` has rewrite support, and the binary is reachable on `PATH` or shimmed on POSIX.
 
 Antigravity evaluates command allowlists after `PreToolUse` overwrites `CommandLine`. If you enforce allowlists, include permitted `rtk` rules such as `command(rtk *)` or `command(rtk git status)`.
@@ -94,5 +94,5 @@ node dist/cli.mjs recall <hash>
 node dist/cli.mjs discover [--limit <n>] [--transcript <path>] [--json]
 ```
 
-- `/rtk` (`skills/rtk/SKILL.md`): runs `status`, `doctor`, `config`, `check`, `discover`, and `recall` through `dist/cli.mjs`.
+- `/rtk` (`skills/rtk/SKILL.md`): runs `status`, `doctor` (exits `1` when rewrite execution is unavailable, an override is rejected, config has issues, or an owned proxy port has a `foreign_listener`), `config`, `check`, `discover` (`--limit` max `1000`, reports `uniqueUnrewritten`, `candidatesChecked`, `skippedTranscripts`, and `truncated`), and `recall` through `dist/cli.mjs`.
 - `/rtk-gain` (`skills/rtk-gain/SKILL.md`): runs `dist/cli.mjs gain --text` (or `--format json` and period flags) without triggering the interactive `--watch` TUI when `rtk llm-proxy` is active.

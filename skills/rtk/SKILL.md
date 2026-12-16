@@ -19,9 +19,9 @@ node "<plugin_root>/dist/cli.mjs" <subcommand> [args]
 
 Choose the subcommand matching the request:
 
-- Read-only diagnostics: `status [--json]` prints plugin state, active config, resolved `rtk` path, capabilities, and loopback proxy health; `doctor [--json]` runs the same checks and exits `1` when `rtk` or config health fails.
+- Read-only diagnostics: `status [--json]` prints plugin state, active config, resolved `rtk` path, capabilities, and loopback proxy health; `doctor [--json]` runs the same checks and exits `1` when rewrite execution is unavailable (including unshimmed off-`PATH`), an override is rejected, config fails validation, or an owned loopback proxy port has a foreign listener.
 - Dry-run check: `check "<command>"` evaluates the `PreToolUse` rewrite pipeline on a synthetic `run_command` call and prints `rewrite`, `passthrough`, or `deny`.
-- Transcript scan: `discover [--limit <n>] [--transcript <path>] [--json]` scans Antigravity `transcript.jsonl` files for unrewritten commands that RTK can compress; `--transcript` may repeat.
+- Transcript scan: `discover [--limit <n>] [--transcript <path>] [--json]` scans Antigravity `transcript.jsonl` files for unrewritten commands that RTK can compress (`--limit` defaults to `20`, max `1000`; reports `uniqueUnrewritten`, `candidatesChecked`, `skippedTranscripts`, and `truncated`); `--transcript` may repeat. Exits `1` if `rtk` lacks rewrite support.
 - Output recovery: `recall <hash>` forwards to `rtk recall <hash>` to recover unfiltered command output saved by RTK.
 - Settings: `config get [key]` reads active settings; run `config set <key> <value>` or `config reset [key]` only when the user explicitly requests a setting change.
 

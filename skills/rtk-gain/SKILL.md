@@ -29,7 +29,7 @@ Append the flags that match the user request:
 - `--failures`: List commands that fell back to raw execution.
 - `--recalls`: Show recall efficiency per filter.
 
-Never pass `--reset` unless the user explicitly asks to clear stored savings statistics.
+Never pass `--reset` unless the user explicitly asks to clear stored savings statistics; when confirmed, pass `--reset --yes` because companion CLI invocations run with non-interactive `stdin`.
 
 ## Interpret metrics and finish
 
