@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -30,10 +30,6 @@ async function makeTempDir(prefix = 'agy-rtk-test-'): Promise<string> {
   tempDirs.push(dir);
   return dir;
 }
-
-beforeEach(() => {
-  // Each test creates isolated temp directories via makeTempDir.
-});
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -436,7 +432,7 @@ describe('resolveDataDir precedence', () => {
       }),
     ).toBe('/tmp/from-plugin-data');
 
-    expect(path.isAbsolute(resolveDataDir())).toBe(true);
+    expect(path.isAbsolute(resolveDataDir({ HOME: home }))).toBe(true);
   });
 
   test('picks surface config.json with largest mtimeMs and falls back to antigravity-cli', async () => {

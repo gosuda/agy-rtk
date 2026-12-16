@@ -521,10 +521,9 @@ function parseBinFlags(raw: Record<string, unknown>): BinFlags | null {
   return { isRtkTokenKiller, hasAntigravityHook, hasRewrite, hasLlmProxy };
 }
 
-function parseBinCapabilities(raw: unknown): RtkBinCapabilities | null {
-  if (!isPlainObject(raw)) {
-    return null;
-  }
+function parseBinMeta(
+  raw: Record<string, unknown>,
+): { readonly bin: string; readonly version: string; readonly mtimeMs: number; readonly size: number } | null {
   const bin = raw['bin'];
   const version = raw['version'];
   const mtimeMs = raw['mtimeMs'];
@@ -538,20 +537,19 @@ function parseBinCapabilities(raw: unknown): RtkBinCapabilities | null {
   if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) {
     return null;
   }
-  const flags = parseBinFlags(raw);
-  if (flags === null) {
+  return { bin, version, mtimeMs, size };
+}
+
+function parseBinCapabilities(raw: unknown): RtkBinCapabilities | null {
+  if (!isPlainObject(raw)) {
     return null;
   }
-  return {
-    bin,
-    mtimeMs,
-    size,
-    version,
-    isRtkTokenKiller: flags.isRtkTokenKiller,
-    hasAntigravityHook: flags.hasAntigravityHook,
-    hasRewrite: flags.hasRewrite,
-    hasLlmProxy: flags.hasLlmProxy,
-  };
+  const meta = parseBinMeta(raw);
+  const flags = parseBinFlags(raw);
+  if (meta === null || flags === null) {
+    return null;
+  }
+  return { ...meta, ...flags };
 }
 
 export async function readBinCache(

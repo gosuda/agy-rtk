@@ -213,10 +213,7 @@ function parseBinFlags(raw) {
   }
   return { isRtkTokenKiller, hasAntigravityHook, hasRewrite, hasLlmProxy };
 }
-function parseBinCapabilities(raw) {
-  if (!isPlainObject(raw)) {
-    return null;
-  }
+function parseBinMeta(raw) {
   const bin = raw["bin"];
   const version = raw["version"];
   const mtimeMs = raw["mtimeMs"];
@@ -230,20 +227,18 @@ function parseBinCapabilities(raw) {
   if (typeof size !== "number" || !Number.isInteger(size) || size < 0) {
     return null;
   }
-  const flags = parseBinFlags(raw);
-  if (flags === null) {
+  return { bin, version, mtimeMs, size };
+}
+function parseBinCapabilities(raw) {
+  if (!isPlainObject(raw)) {
     return null;
   }
-  return {
-    bin,
-    mtimeMs,
-    size,
-    version,
-    isRtkTokenKiller: flags.isRtkTokenKiller,
-    hasAntigravityHook: flags.hasAntigravityHook,
-    hasRewrite: flags.hasRewrite,
-    hasLlmProxy: flags.hasLlmProxy
-  };
+  const meta = parseBinMeta(raw);
+  const flags = parseBinFlags(raw);
+  if (meta === null || flags === null) {
+    return null;
+  }
+  return { ...meta, ...flags };
 }
 async function readBinCache(dataDir, bin, statInfo) {
   try {
@@ -526,7 +521,7 @@ function execSubprocess(bin, args, options = {}) {
   });
 }
 function isProbeTransientFailure(res) {
-  return res.timedOut || res.spawnError !== null;
+  return res.timedOut || res.spawnError !== null || res.signal !== null;
 }
 async function probeTokenKillerFlags(bin, timeoutMs) {
   const [agyRes, rewriteRes, proxyRes] = await Promise.all([
@@ -963,6 +958,15 @@ function userMarkdownStep(markdown) {
     }
   };
 }
+function isExecutableOnPlatform(resolved, config, platform) {
+  return resolved.onPath || platform !== "win32" && config.off_path_shim;
+}
+function canExecuteRewrite(resolved, caps, config, platform) {
+  if (resolved === null || caps === null || !caps.isRtkTokenKiller) {
+    return false;
+  }
+  return (caps.hasAntigravityHook || caps.hasRewrite) && isExecutableOnPlatform(resolved, config, platform);
+}
 function diagnoseBinaryIssue(resolved, caps, rejectedOverride, config, platform) {
   const prefix = rejectedOverride !== null ? `${rejectedOverride}. ` : "";
   if (resolved === null) {
@@ -977,14 +981,10 @@ function diagnoseBinaryIssue(resolved, caps, rejectedOverride, config, platform)
   if (!caps.hasAntigravityHook && !caps.hasRewrite) {
     return `agy-rtk: ${prefix}\`${resolved.bin}\` (${caps.version}) lacks \`hook antigravity\` and \`rewrite\`. ` + "Upgrade `rtk` to enable command rewriting.";
   }
-  const executableEnv = resolved.onPath || platform !== "win32" && config.off_path_shim;
-  if (!executableEnv) {
+  if (!isExecutableOnPlatform(resolved, config, platform)) {
     return `agy-rtk: ${prefix}\`${resolved.bin}\` is not on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` + "Add its directory to PATH or enable `off_path_shim` on POSIX.";
   }
-  if (rejectedOverride !== null) {
-    return `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.`;
-  }
-  return null;
+  return rejectedOverride !== null ? `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.` : null;
 }
 function formatProxyNotice(proxy) {
   switch (proxy.kind) {
@@ -1022,8 +1022,7 @@ async function handleSessionStart(_rawInput, env = process.env, platform = proce
         steps.push(userMarkdownStep(proxyNotice));
       }
     }
-    const canRewrite = resolved !== null && caps !== null && caps.isRtkTokenKiller && (caps.hasAntigravityHook || caps.hasRewrite) && (resolved.onPath || platform !== "win32" && config.off_path_shim);
-    if (wantsAwareness && canRewrite) {
+    if (wantsAwareness && canExecuteRewrite(resolved, caps, config, platform)) {
       steps.push({
         systemMessage: { systemMessage: awarenessMessage(config.awareness_level) }
       });
@@ -1097,6 +1096,9 @@ function isMainModule() {
   }
 }
 function writeJsonAndExit(payload) {
+  process.stdout.on?.("error", () => {
+    process.exit(0);
+  });
   const line = `${JSON.stringify(payload)}
 `;
   process.stdout.write(line, "utf8", () => {

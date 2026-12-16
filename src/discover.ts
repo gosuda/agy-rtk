@@ -176,8 +176,14 @@ export function isAlreadyRtkCommand(command: string): boolean {
   return trimmed.startsWith('rtk ') || /^export\s+PATH=[^;]+;\s*rtk\s+/.test(trimmed);
 }
 
+const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+
 async function readTranscriptText(filePath: string): Promise<string | null> {
   try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size > MAX_TRANSCRIPT_BYTES) {
+      return null;
+    }
     return await readFile(filePath, 'utf8');
   } catch {
     return null;

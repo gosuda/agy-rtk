@@ -430,10 +430,7 @@ function parseBinFlags(raw) {
   }
   return { isRtkTokenKiller, hasAntigravityHook, hasRewrite, hasLlmProxy };
 }
-function parseBinCapabilities(raw) {
-  if (!isPlainObject(raw)) {
-    return null;
-  }
+function parseBinMeta(raw) {
   const bin = raw["bin"];
   const version = raw["version"];
   const mtimeMs = raw["mtimeMs"];
@@ -447,20 +444,18 @@ function parseBinCapabilities(raw) {
   if (typeof size !== "number" || !Number.isInteger(size) || size < 0) {
     return null;
   }
-  const flags = parseBinFlags(raw);
-  if (flags === null) {
+  return { bin, version, mtimeMs, size };
+}
+function parseBinCapabilities(raw) {
+  if (!isPlainObject(raw)) {
     return null;
   }
-  return {
-    bin,
-    mtimeMs,
-    size,
-    version,
-    isRtkTokenKiller: flags.isRtkTokenKiller,
-    hasAntigravityHook: flags.hasAntigravityHook,
-    hasRewrite: flags.hasRewrite,
-    hasLlmProxy: flags.hasLlmProxy
-  };
+  const meta = parseBinMeta(raw);
+  const flags = parseBinFlags(raw);
+  if (meta === null || flags === null) {
+    return null;
+  }
+  return { ...meta, ...flags };
 }
 async function readBinCache(dataDir, bin, statInfo) {
   try {
@@ -748,7 +743,7 @@ function execSubprocess(bin, args, options = {}) {
   });
 }
 function isProbeTransientFailure(res) {
-  return res.timedOut || res.spawnError !== null;
+  return res.timedOut || res.spawnError !== null || res.signal !== null;
 }
 async function probeTokenKillerFlags(bin, timeoutMs) {
   const [agyRes, rewriteRes, proxyRes] = await Promise.all([
@@ -1291,8 +1286,13 @@ function isAlreadyRtkCommand(command) {
   const trimmed = command.trim();
   return trimmed.startsWith("rtk ") || /^export\s+PATH=[^;]+;\s*rtk\s+/.test(trimmed);
 }
+var MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 async function readTranscriptText(filePath) {
   try {
+    const info = await stat3(filePath);
+    if (!info.isFile() || info.size > MAX_TRANSCRIPT_BYTES) {
+      return null;
+    }
     return await readFile2(filePath, "utf8");
   } catch {
     return null;

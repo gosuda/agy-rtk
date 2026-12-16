@@ -61,6 +61,26 @@ function userMarkdownStep(markdown: string): InjectedSystemStep {
   };
 }
 
+function isExecutableOnPlatform(
+  resolved: ResolvedRtk,
+  config: AgyRtkConfig,
+  platform: string,
+): boolean {
+  return resolved.onPath || (platform !== 'win32' && config.off_path_shim);
+}
+
+function canExecuteRewrite(
+  resolved: ResolvedRtk | null,
+  caps: RtkBinCapabilities | null,
+  config: AgyRtkConfig,
+  platform: string,
+): boolean {
+  if (resolved === null || caps === null || !caps.isRtkTokenKiller) {
+    return false;
+  }
+  return (caps.hasAntigravityHook || caps.hasRewrite) && isExecutableOnPlatform(resolved, config, platform);
+}
+
 function diagnoseBinaryIssue(
   resolved: ResolvedRtk | null,
   caps: RtkBinCapabilities | null,
@@ -90,17 +110,13 @@ function diagnoseBinaryIssue(
       'Upgrade `rtk` to enable command rewriting.'
     );
   }
-  const executableEnv = resolved.onPath || (platform !== 'win32' && config.off_path_shim);
-  if (!executableEnv) {
+  if (!isExecutableOnPlatform(resolved, config, platform)) {
     return (
       `agy-rtk: ${prefix}\`${resolved.bin}\` is not on PATH and off-PATH shimming is disabled or unsupported on ${platform}. ` +
       'Add its directory to PATH or enable `off_path_shim` on POSIX.'
     );
   }
-  if (rejectedOverride !== null) {
-    return `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.`;
-  }
-  return null;
+  return rejectedOverride !== null ? `agy-rtk: ${rejectedOverride}; using \`${resolved.bin}\`.` : null;
 }
 
 function formatProxyNotice(proxy: ProxyHealthStatus): string | null {
@@ -154,14 +170,7 @@ export async function handleSessionStart(
       }
     }
 
-    const canRewrite =
-      resolved !== null &&
-      caps !== null &&
-      caps.isRtkTokenKiller &&
-      (caps.hasAntigravityHook || caps.hasRewrite) &&
-      (resolved.onPath || (platform !== 'win32' && config.off_path_shim));
-
-    if (wantsAwareness && canRewrite) {
+    if (wantsAwareness && canExecuteRewrite(resolved, caps, config, platform)) {
       steps.push({
         systemMessage: { systemMessage: awarenessMessage(config.awareness_level) },
       });
@@ -247,6 +256,9 @@ function isMainModule(): boolean {
 }
 
 function writeJsonAndExit(payload: unknown): void {
+  process.stdout.on?.('error', () => {
+    process.exit(0);
+  });
   const line = `${JSON.stringify(payload)}\n`;
   process.stdout.write(line, 'utf8', () => {
     process.exit(0);

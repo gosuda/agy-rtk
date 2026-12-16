@@ -55,9 +55,19 @@ const fs = require("node:fs");
 for (const file of ["dist/hook.mjs", "dist/cli.mjs"]) {
   const text = fs.readFileSync(file, "utf8");
   const specs = [];
-  const re = /(?:^|\n)\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
-  for (const m of text.matchAll(re)) {
+  const staticRe = /(?:^|\n)\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
+  for (const m of text.matchAll(staticRe)) {
     specs.push(m[1]);
+  }
+  const dynamicRe = /\b(?:import|require)\s*\(\s*([^)]+?)\s*\)/g;
+  for (const m of text.matchAll(dynamicRe)) {
+    const arg = m[1].trim();
+    const lit = /^["'\'']([^"'\'']+)["'\'']$/.exec(arg);
+    if (!lit) {
+      console.error(`non-literal dynamic import/require in ${file}: ${arg}`);
+      process.exit(1);
+    }
+    specs.push(lit[1]);
   }
   if (specs.length === 0) {
     console.error(`no ESM imports found in ${file}`);

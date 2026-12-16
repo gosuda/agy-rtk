@@ -537,6 +537,25 @@ describe('companion CLI e2e via node cli.mjs', () => {
       entries: [{ command: 'git status', rewritten: 'rtk git status', count: 2 }],
     });
 
+    const fixture2 = path.join(home, 'fixture2.jsonl');
+    await writeTranscript(fixture2, ['git status', 'cargo test']);
+    const multiRes = await runCliProcess(
+      ['discover', '--transcript', fixture, '--transcript', fixture2, '--json'],
+      env,
+    );
+    expect(multiRes.exitCode).toBe(0);
+    expect(JSON.parse(multiRes.stdout)).toEqual({
+      transcriptsScanned: 2,
+      totalRunCommands: 6,
+      alreadyRtkCount: 1,
+      unrewrittenCount: 5,
+      rewritableCalls: 5,
+      entries: [
+        { command: 'git status', rewritten: 'rtk git status', count: 3 },
+        { command: 'cargo test', rewritten: 'rtk cargo test', count: 2 },
+      ],
+    });
+
     const textRes = await runCliProcess(['discover', '--transcript', fixture], env);
     expect(textRes.exitCode).toBe(0);
     expect(textRes.stdout).toContain('2x  git status -> rtk git status');

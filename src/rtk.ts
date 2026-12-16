@@ -402,7 +402,7 @@ type TokenKillerFlags = {
 };
 
 function isProbeTransientFailure(res: ExecSubprocessResult): boolean {
-  return res.timedOut || res.spawnError !== null;
+  return res.timedOut || res.spawnError !== null || res.signal !== null;
 }
 
 async function probeTokenKillerFlags(
