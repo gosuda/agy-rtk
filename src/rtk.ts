@@ -4,7 +4,9 @@ import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import {
+  loadConfig,
   readBinCache,
+  resolveDataDir,
   writeBinCache,
   type AgyRtkConfig,
   type RtkBinCapabilities,
@@ -525,9 +527,13 @@ function makeAllowResponse(rewritten: string, params: RunPreToolRewriteParams): 
   };
 }
 
-function parseJsonObject(raw: string): Record<string, unknown> | null {
+export function parseJsonObject(raw: string): Record<string, unknown> | null {
+  const cleaned = stripBom(raw).trim();
+  if (cleaned === '') {
+    return null;
+  }
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(cleaned);
     return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
@@ -547,7 +553,7 @@ async function runAntigravityHook(
   if (res.timedOut || res.spawnError !== null || res.exitCode !== 0) {
     return {};
   }
-  const parsed = parseJsonObject(stripBom(res.stdout).trim());
+  const parsed = parseJsonObject(res.stdout);
   if (parsed === null) {
     return {};
   }
@@ -613,6 +619,108 @@ export async function runPreToolRewrite(
     return runFallbackRewrite(params, validCwd);
   }
   return {};
+}
+
+export function pickNonEmptyString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim() !== '') {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function extractCwd(parsed: Record<string, unknown>, args: Record<string, unknown>): string | undefined {
+  const fromArgs = pickNonEmptyString(args, ['Cwd', 'cwd']);
+  if (fromArgs !== undefined) {
+    return fromArgs;
+  }
+  const fromRoot = pickNonEmptyString(parsed, ['cwd']);
+  if (fromRoot !== undefined) {
+    return fromRoot;
+  }
+  const workspaces = parsed['workspacePaths'];
+  if (Array.isArray(workspaces) && typeof workspaces[0] === 'string' && workspaces[0].trim() !== '') {
+    return workspaces[0];
+  }
+  return undefined;
+}
+
+function extractToolArgs(toolCall: Record<string, unknown>): Record<string, unknown> | null {
+  if (isPlainObject(toolCall['args'])) {
+    return toolCall['args'];
+  }
+  return isPlainObject(toolCall['arguments']) ? toolCall['arguments'] : null;
+}
+
+type ParsedPreToolRequest = {
+  readonly commandLine: string;
+  readonly cwd: string | undefined;
+};
+
+function extractPreToolRequest(rawInput: string): ParsedPreToolRequest | null {
+  const parsed = parseJsonObject(rawInput);
+  if (parsed === null) {
+    return null;
+  }
+  const toolCall = parsed['toolCall'];
+  if (!isPlainObject(toolCall) || toolCall['name'] !== 'run_command') {
+    return null;
+  }
+  const rawArgs = extractToolArgs(toolCall);
+  if (rawArgs === null) {
+    return null;
+  }
+  const commandLine = pickNonEmptyString(rawArgs, ['CommandLine', 'command', 'cmd']);
+  if (commandLine === undefined) {
+    return null;
+  }
+  return { commandLine, cwd: extractCwd(parsed, rawArgs) };
+}
+
+export async function evaluatePreToolUse(
+  rawInput: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
+): Promise<PreToolUseResponse> {
+  try {
+    if (env['RTK_DISABLED'] === '1') {
+      return {};
+    }
+    const req = extractPreToolRequest(rawInput);
+    if (req === null) {
+      return {};
+    }
+    const dataDir = resolveDataDir(env);
+    const { config } = await loadConfig(dataDir);
+    if (!config.rewrite_enabled) {
+      return {};
+    }
+    const { resolved } = resolveRtkBinary(env, config, platform);
+    if (resolved === null) {
+      return {};
+    }
+    const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
+    if (caps === null) {
+      return {};
+    }
+    return await runPreToolRewrite({
+      rawPayload: stripBom(rawInput),
+      commandLine: req.commandLine,
+      cwd: req.cwd,
+      resolved,
+      caps,
+      config,
+      env,
+      platform,
+    });
+  } catch {
+    return {};
+  }
 }
 
 function addHttpSchemeIfMissing(raw: string): string {

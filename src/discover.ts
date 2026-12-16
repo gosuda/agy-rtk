@@ -193,14 +193,14 @@ type TranscriptStats = {
 };
 
 async function collectTranscriptStats(transcriptPaths: readonly string[]): Promise<TranscriptStats> {
-  const contents = await Promise.all(transcriptPaths.map((p) => readTranscriptText(p)));
   let transcriptsScanned = 0;
   let totalRunCommands = 0;
   let alreadyRtkCount = 0;
   let unrewrittenCount = 0;
   const freqMap = new Map<string, number>();
 
-  for (const content of contents) {
+  for (const transcriptPath of transcriptPaths) {
+    const content = await readTranscriptText(transcriptPath);
     if (content === null) {
       continue;
     }

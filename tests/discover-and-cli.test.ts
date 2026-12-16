@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -33,34 +32,19 @@ async function makeTempDir(prefix = 'agy-rtk-cli-test-'): Promise<string> {
 }
 
 function resolveHostNode(): string {
-  const pathVal = process.env['PATH'] ?? '';
-  for (const dir of pathVal.split(':')) {
-    if (dir === '') {
-      continue;
-    }
-    const candidate = path.join(dir, 'node');
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return 'node';
+  const dirs = (process.env['PATH'] ?? '').split(':').filter((d) => d !== '');
+  return dirs.map((d) => path.join(d, 'node')).find((p) => existsSync(p)) ?? 'node';
 }
 
-function buildCliBundle(outfile: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      process.execPath,
-      ['build', '--target=node', '--format=esm', `--outfile=${outfile}`, path.join(REPO_ROOT, 'src', 'cli.ts')],
-      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000 },
-      (err, _stdout, stderr) => {
-        if (err !== null) {
-          reject(new Error(`bun build failed: ${err.message}\n${stderr}`));
-          return;
-        }
-        resolve();
-      },
-    );
-  });
+async function buildCliBundle(outfile: string): Promise<void> {
+  const res = await execSubprocess(
+    process.execPath,
+    ['build', '--target=node', '--format=esm', `--outfile=${outfile}`, path.join(REPO_ROOT, 'src', 'cli.ts')],
+    { cwd: REPO_ROOT, timeoutMs: 10_000 },
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`bun build failed: ${res.spawnError ?? res.stderr}`);
+  }
 }
 
 beforeAll(async () => {
@@ -82,19 +66,11 @@ afterAll(async () => {
 });
 
 afterEach(async () => {
-  while (activeServers.length > 0) {
-    const srv = activeServers.pop();
-    if (srv !== undefined) {
-      await new Promise<void>((resolve) => {
-        srv.close(() => resolve());
-      });
-    }
+  for (const srv of activeServers.splice(0)) {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir !== undefined) {
-      await rm(dir, { recursive: true, force: true });
-    }
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -126,25 +102,12 @@ async function writeMockRtk(dir: string, options: MockCliRtkOptions = {}): Promi
 import { appendFileSync, readFileSync } from 'node:fs';
 const cfg = ${cfgJson};
 const args = process.argv.slice(2);
-if (cfg.probeLogPath) {
-  appendFileSync(cfg.probeLogPath, JSON.stringify(args) + '\\n');
-}
-if (args[0] === '--version') {
-  console.log(cfg.version);
-  process.exit(0);
-}
-if (args[0] === 'gain' && args[1] === '--help') {
-  process.exit(cfg.isTokenKiller ? 0 : 1);
-}
-if (args[0] === 'hook' && args[1] === 'antigravity' && args[2] === '--help') {
-  process.exit(cfg.hasAntigravity ? 0 : 1);
-}
-if (args[0] === 'rewrite' && args[1] === '--help') {
-  process.exit(cfg.hasRewrite ? 0 : 1);
-}
-if (args[0] === 'llm-proxy' && args[1] === '--help') {
-  process.exit(cfg.hasLlmProxy ? 0 : 1);
-}
+if (cfg.probeLogPath) appendFileSync(cfg.probeLogPath, JSON.stringify(args) + '\\n');
+if (args[0] === '--version') { console.log(cfg.version); process.exit(0); }
+if (args[0] === 'gain' && args[1] === '--help') process.exit(cfg.isTokenKiller ? 0 : 1);
+if (args[0] === 'hook' && args[1] === 'antigravity' && args[2] === '--help') process.exit(cfg.hasAntigravity ? 0 : 1);
+if (args[0] === 'rewrite' && args[1] === '--help') process.exit(cfg.hasRewrite ? 0 : 1);
+if (args[0] === 'llm-proxy' && args[1] === '--help') process.exit(cfg.hasLlmProxy ? 0 : 1);
 if (args[0] === 'hook' && args[1] === 'antigravity') {
   const parsed = JSON.parse(readFileSync(0, 'utf8'));
   const cmd = parsed?.toolCall?.args?.CommandLine ?? '';
@@ -173,21 +136,15 @@ if (args[0] === 'rewrite') {
 }
 if (args[0] === 'gain') {
   process.stdout.write(JSON.stringify({ forwarded: args }) + '\\n');
-  if (cfg.gainExitCode !== 0) {
-    process.stderr.write('mock gain stderr\\n');
-  }
+  if (cfg.gainExitCode !== 0) process.stderr.write('mock gain stderr\\n');
   process.exit(cfg.gainExitCode);
 }
 if (args[0] === 'recall') {
   process.stdout.write('recalled:' + args.slice(1).join(' ') + '\\n');
-  if (cfg.recallExitCode !== 0) {
-    process.stderr.write('mock recall stderr\\n');
-  }
+  if (cfg.recallExitCode !== 0) process.stderr.write('mock recall stderr\\n');
   process.exit(cfg.recallExitCode);
 }
-if (args[0] === 'llm-proxy' && args[1] === 'start') {
-  process.exit(1);
-}
+if (args[0] === 'llm-proxy' && args[1] === 'start') process.exit(1);
 process.exit(0);
 `;
   await writeFile(binPath, script, 'utf8');
@@ -215,6 +172,35 @@ async function runCliProcess(
   return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
 }
 
+async function setupCliEnv(mockOpts: MockCliRtkOptions = {}): Promise<{
+  readonly home: string;
+  readonly dataDir: string;
+  readonly binDir: string;
+  readonly env: NodeJS.ProcessEnv;
+}> {
+  const home = await makeTempDir();
+  const dataDir = path.join(home, 'data');
+  const binDir = path.join(home, 'bin');
+  await writeMockRtk(binDir, mockOpts);
+  return { home, dataDir, binDir, env: makeEnv(home, dataDir, { PATH: binDir }) };
+}
+
+async function writeTranscript(filePath: string, commands: readonly string[]): Promise<void> {
+  const lines = commands.map((cmd) =>
+    JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: cmd } }] }),
+  );
+  await writeFile(filePath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+async function listenLoopback(srv: Server): Promise<number> {
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  if (addr === null || typeof addr === 'string') {
+    throw new Error('Unexpected server address');
+  }
+  return addr.port;
+}
+
 async function startHealthyProxyServer(): Promise<{ readonly url: string }> {
   const srv = createServer((req, res) => {
     if (req.url === '/health') {
@@ -226,31 +212,14 @@ async function startHealthyProxyServer(): Promise<{ readonly url: string }> {
     res.end('not found');
   });
   activeServers.push(srv);
-  await new Promise<void>((resolve) => {
-    srv.listen(0, '127.0.0.1', () => resolve());
-  });
-  const addr = srv.address();
-  if (addr === null || typeof addr === 'string') {
-    throw new Error('Unexpected proxy server address');
-  }
-  return { url: `http://127.0.0.1:${addr.port}` };
+  const port = await listenLoopback(srv);
+  return { url: `http://127.0.0.1:${port}` };
 }
 
 async function reserveUnusedPort(): Promise<number> {
-  const srv = createServer((_req, res) => {
-    res.end('closing');
-  });
-  await new Promise<void>((resolve) => {
-    srv.listen(0, '127.0.0.1', () => resolve());
-  });
-  const addr = srv.address();
-  if (addr === null || typeof addr === 'string') {
-    throw new Error('Unexpected port reservation address');
-  }
-  const port = addr.port;
-  await new Promise<void>((resolve) => {
-    srv.close(() => resolve());
-  });
+  const srv = createServer((_req, res) => res.end('closing'));
+  const port = await listenLoopback(srv);
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
   return port;
 }
 
@@ -259,11 +228,7 @@ function parseJsonRecord(text: string): Record<string, unknown> {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('Expected JSON object');
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(parsed)) {
-    out[k] = v;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(parsed));
 }
 
 describe('transcript discovery scanner', () => {
@@ -332,40 +297,24 @@ describe('transcript discovery scanner', () => {
     const tB = path.join(dir, 'b.jsonl');
     const missing = path.join(dir, 'missing.jsonl');
 
-    await writeFile(
-      tA,
-      [
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'cargo test' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'htop' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'rtk git diff' } }] }),
-      ].join('\n'),
-      'utf8',
-    );
-    await writeFile(
-      tB,
-      [
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'git status' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'git log -n 3' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'cargo test' } }] }),
-      ].join('\n'),
-      'utf8',
-    );
+    await writeTranscript(tA, ['"git status"', 'cargo test', 'htop', 'rtk git diff']);
+    await writeTranscript(tB, ['git status', 'git log -n 3', 'cargo test']);
 
     const resolved: ResolvedRtk = { bin: rtkBin, source: 'fallback', onPath: false };
+    const caps = {
+      bin: rtkBin,
+      mtimeMs: 1,
+      size: 1,
+      version: '1.3.0',
+      isRtkTokenKiller: true,
+      hasAntigravityHook: true,
+      hasRewrite: true,
+      hasLlmProxy: false,
+    };
     const report = await discoverMissedSavings({
       transcriptPaths: [tA, tB, missing],
       resolved,
-      caps: {
-        bin: rtkBin,
-        mtimeMs: 1,
-        size: 1,
-        version: '1.3.0',
-        isRtkTokenKiller: true,
-        hasAntigravityHook: true,
-        hasRewrite: true,
-        hasLlmProxy: false,
-      },
+      caps,
       config: DEFAULT_CONFIG,
       limit: 2,
       env: makeEnv(dir, dir),
@@ -507,11 +456,7 @@ describe('companion CLI e2e via node cli.mjs', () => {
   });
 
   test('check prints rewrite, passthrough, and deny summaries matching hook behavior', async () => {
-    const home = await makeTempDir();
-    const dataDir = path.join(home, 'data');
-    const binDir = path.join(home, 'bin');
-    await writeMockRtk(binDir);
-    const env = makeEnv(home, dataDir, { PATH: binDir });
+    const { home, dataDir, env } = await setupCliEnv();
 
     const rewriteRes = await runCliProcess(['check', 'git status'], env);
     expect(rewriteRes.exitCode).toBe(0);
@@ -545,11 +490,7 @@ describe('companion CLI e2e via node cli.mjs', () => {
   });
 
   test('gain and recall forward arguments, stdout, stderr, and exit codes', async () => {
-    const home = await makeTempDir();
-    const dataDir = path.join(home, 'data');
-    const binDir = path.join(home, 'bin');
-    await writeMockRtk(binDir);
-    const env = makeEnv(home, dataDir, { PATH: binDir });
+    const { home, dataDir, env } = await setupCliEnv();
 
     const gainOk = await runCliProcess(['gain', '--history', '--json'], env);
     expect(gainOk.exitCode).toBe(0);
@@ -580,23 +521,10 @@ describe('companion CLI e2e via node cli.mjs', () => {
     expect(missingRecall.exitCode).toBe(1);
   });
 
-  test('discover subcommand parses flags, scans transcripts, and rejects invalid arguments', async () => {
-    const home = await makeTempDir();
-    const dataDir = path.join(home, 'data');
-    const binDir = path.join(home, 'bin');
-    await writeMockRtk(binDir);
+  test('discover subcommand parses flags, scans transcripts, and rejects invalid arguments or unusable rtk', async () => {
+    const { home, dataDir, env } = await setupCliEnv();
     const fixture = path.join(home, 'fixture.jsonl');
-    await writeFile(
-      fixture,
-      [
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'cargo test' } }] }),
-        JSON.stringify({ tool_calls: [{ name: 'run_command', args: { CommandLine: 'rtk git diff' } }] }),
-      ].join('\n'),
-      'utf8',
-    );
-    const env = makeEnv(home, dataDir, { PATH: binDir });
+    await writeTranscript(fixture, ['"git status"', '"git status"', 'cargo test', 'rtk git diff']);
 
     const jsonRes = await runCliProcess(['discover', '--transcript', fixture, '--limit', '1', '--json'], env);
     expect(jsonRes.exitCode).toBe(0);
@@ -621,6 +549,19 @@ describe('companion CLI e2e via node cli.mjs', () => {
 
     const badFlag = await runCliProcess(['discover', '--unknown'], env);
     expect(badFlag.exitCode).toBe(1);
+
+    const missingBinDiscover = await runCli(['discover', '--transcript', fixture], makeEnv(home, dataDir), 'win32');
+    expect(missingBinDiscover.exitCode).toBe(1);
+    expect(missingBinDiscover.stderr).toContain('rtk binary not found');
+
+    const wrongBinDir = path.join(home, 'wrong-bin');
+    await writeMockRtk(wrongBinDir, { isTokenKiller: false });
+    const wrongBinDiscover = await runCliProcess(
+      ['discover', '--transcript', fixture],
+      makeEnv(home, path.join(home, 'wrong-data'), { PATH: wrongBinDir }),
+    );
+    expect(wrongBinDiscover.exitCode).toBe(1);
+    expect(wrongBinDiscover.stderr).toContain('not Rust Token Killer');
 
     const autoTranscript = path.join(home, '.gemini', 'antigravity', 'brain', 's1', '.system_generated', 'logs', 'transcript.jsonl');
     await mkdir(path.dirname(autoTranscript), { recursive: true });

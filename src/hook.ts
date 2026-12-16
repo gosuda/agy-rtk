@@ -5,10 +5,10 @@ import { loadConfig, resolveDataDir, type AgyRtkConfig, type AwarenessLevel, typ
 import {
   checkLoopbackProxy,
   ensureRtkCapabilities,
+  evaluatePreToolUse,
+  parseJsonObject,
+  pickNonEmptyString,
   resolveRtkBinary,
-  runPreToolRewrite,
-  stripBom,
-  type PreToolUseResponse,
   type ProxyHealthStatus,
   type ResolvedRtk,
 } from './rtk';
@@ -50,122 +50,7 @@ export function awarenessMessage(level: AwarenessLevel): string {
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  const cleaned = stripBom(raw).trim();
-  if (cleaned === '') {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(cleaned);
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim() !== '') {
-      return val;
-    }
-  }
-  return undefined;
-}
-
-function extractCwd(parsed: Record<string, unknown>, args: Record<string, unknown>): string | undefined {
-  const fromArgs = pickNonEmptyString(args, ['Cwd', 'cwd']);
-  if (fromArgs !== undefined) {
-    return fromArgs;
-  }
-  const fromRoot = pickNonEmptyString(parsed, ['cwd']);
-  if (fromRoot !== undefined) {
-    return fromRoot;
-  }
-  const workspaces = parsed['workspacePaths'];
-  if (Array.isArray(workspaces) && typeof workspaces[0] === 'string' && workspaces[0].trim() !== '') {
-    return workspaces[0];
-  }
-  return undefined;
-}
-
-type ParsedPreToolRequest = {
-  readonly commandLine: string;
-  readonly cwd: string | undefined;
-};
-
-function extractPreToolRequest(rawInput: string): ParsedPreToolRequest | null {
-  const parsed = parseJsonObject(rawInput);
-  if (parsed === null) {
-    return null;
-  }
-  const toolCall = parsed['toolCall'];
-  if (!isPlainObject(toolCall) || toolCall['name'] !== 'run_command') {
-    return null;
-  }
-  const rawArgs = isPlainObject(toolCall['args'])
-    ? toolCall['args']
-    : isPlainObject(toolCall['arguments'])
-      ? toolCall['arguments']
-      : null;
-  if (rawArgs === null) {
-    return null;
-  }
-  const commandLine = pickNonEmptyString(rawArgs, ['CommandLine', 'command', 'cmd']);
-  if (commandLine === undefined) {
-    return null;
-  }
-  return { commandLine, cwd: extractCwd(parsed, rawArgs) };
-}
-
-export async function handlePreToolUse(
-  rawInput: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform,
-): Promise<PreToolUseResponse> {
-  try {
-    if (env['RTK_DISABLED'] === '1') {
-      return {};
-    }
-    const req = extractPreToolRequest(rawInput);
-    if (req === null) {
-      return {};
-    }
-    const dataDir = resolveDataDir(env);
-    const { config } = await loadConfig(dataDir);
-    if (!config.rewrite_enabled) {
-      return {};
-    }
-    const { resolved } = resolveRtkBinary(env, config, platform);
-    if (resolved === null) {
-      return {};
-    }
-    const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
-    if (caps === null) {
-      return {};
-    }
-    return await runPreToolRewrite({
-      rawPayload: stripBom(rawInput),
-      commandLine: req.commandLine,
-      cwd: req.cwd,
-      resolved,
-      caps,
-      config,
-      env,
-      platform,
-    });
-  } catch {
-    return {};
-  }
-}
+export const handlePreToolUse = evaluatePreToolUse;
 
 function userMarkdownStep(markdown: string): InjectedSystemStep {
   return {

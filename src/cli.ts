@@ -18,10 +18,9 @@ import {
 import {
   checkLoopbackProxy,
   ensureRtkCapabilities,
+  evaluatePreToolUse,
   execSubprocess,
   resolveRtkBinary,
-  runPreToolRewrite,
-  type PreToolUseResponse,
   type ProxyHealthStatus,
   type ResolvedRtk,
 } from './rtk';
@@ -285,49 +284,6 @@ async function forwardRtkSubcommand(
   };
 }
 
-async function previewPreToolRewrite(
-  command: string,
-  env: NodeJS.ProcessEnv,
-  platform: string,
-): Promise<PreToolUseResponse> {
-  try {
-    if (env['RTK_DISABLED'] === '1') {
-      return {};
-    }
-    const dataDir = resolveDataDir(env);
-    const { config } = await loadConfig(dataDir);
-    if (!config.rewrite_enabled) {
-      return {};
-    }
-    const { resolved } = resolveRtkBinary(env, config, platform);
-    if (resolved === null) {
-      return {};
-    }
-    const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
-    if (caps === null) {
-      return {};
-    }
-    const rawPayload = JSON.stringify({
-      hookEventName: 'PreToolUse',
-      toolCall: {
-        name: 'run_command',
-        args: { CommandLine: command },
-      },
-    });
-    return await runPreToolRewrite({
-      rawPayload,
-      commandLine: command,
-      resolved,
-      caps,
-      config,
-      env,
-      platform,
-    });
-  } catch {
-    return {};
-  }
-}
-
 async function runCheckCommand(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -337,7 +293,14 @@ async function runCheckCommand(
   if (command === '') {
     return { exitCode: 1, stdout: '', stderr: 'Usage: agy-rtk check <command...>\n' };
   }
-  const res = await previewPreToolRewrite(command, env, platform);
+  const rawPayload = JSON.stringify({
+    hookEventName: 'PreToolUse',
+    toolCall: {
+      name: 'run_command',
+      args: { CommandLine: command },
+    },
+  });
+  const res = await evaluatePreToolUse(rawPayload, env, platform);
   if ('decision' in res && res.decision === 'deny') {
     return { exitCode: 0, stdout: `deny: ${res.reason}\n`, stderr: '' };
   }
