@@ -97,7 +97,7 @@ if (checks.some((ok) => !ok)) {
 
 echo "[4/8] No-rules and drift check"
 for forbidden in rules AGENTS.md GEMINI.md CLAUDE.md mcp.json .mcp.json mcp_config.json agents; do
-  if [[ -e "$root/$forbidden" ]]; then
+  if [[ -e "$root/$forbidden" || -L "$root/$forbidden" ]]; then
     echo "forbidden plugin artifact present: $forbidden" >&2
     exit 1
   fi
@@ -268,8 +268,25 @@ else
     echo "neither typescript.js nor rg is available for refused-construct scan" >&2
     exit 1
   }
-  if rg -n --pcre2 ':\s*any\b|\bas\s+any\b|<any>|as\s+unknown\s+as|[A-Za-z0-9_$)\]]!(?!=)' src tests types; then
+  scan_dirs=()
+  for dir in src tests types; do
+    if [[ -d "$dir" ]]; then
+      scan_dirs+=("$dir")
+    fi
+  done
+  if ((${#scan_dirs[@]} == 0)); then
+    echo "no scan directories found among src, tests, types" >&2
     exit 1
+  fi
+  rg_status=0
+  rg -n -g '*.ts' ':\s*any\b|\bas\s+any\b|<any>|as\s+unknown\s+as|[A-Za-z0-9_$)\]]!([^=]|$)' "${scan_dirs[@]}" || rg_status=$?
+  if ((rg_status == 0)); then
+    echo "refused TypeScript constructs found" >&2
+    exit 1
+  fi
+  if ((rg_status >= 2)); then
+    echo "rg refused-construct scan failed with exit code $rg_status" >&2
+    exit "$rg_status"
   fi
 fi
 
