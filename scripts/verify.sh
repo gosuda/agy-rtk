@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$root"
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$root"
 
 bun_cache=${BUN_INSTALL_CACHE_DIR:-${BUN_INSTALL:-$HOME/.bun}/install/cache}
 scratch=$(mktemp -d)
 cleanup() {
-  rm -rf "$scratch"
+  rm -rf -- "$scratch"
 }
 trap cleanup EXIT
 
@@ -34,21 +34,58 @@ pick_first_executable() {
 }
 
 echo "[1/8] Preflight tool check"
-for tool in bun node agy; do
+for tool in bun node; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "missing required tool on PATH: $tool" >&2
     exit 1
   }
 done
-printf 'bun: %s\nnode: %s\nagy: %s\n' "$(bun --version)" "$(node --version)" "$(agy --version)"
+node_major=$(node -p 'Number(process.versions.node.split(".")[0])')
+if ((node_major < 24)); then
+  echo "node >= 24 required (found $(node --version))" >&2
+  exit 1
+fi
+if [[ ! -f .bun-version ]]; then
+  echo "missing .bun-version" >&2
+  exit 1
+fi
+expected_bun=$(tr -d '[:space:]' < .bun-version)
+if [[ -z "$expected_bun" ]]; then
+  echo "empty .bun-version" >&2
+  exit 1
+fi
+actual_bun=$(bun --version)
+if [[ "$actual_bun" != "$expected_bun" ]]; then
+  echo "warning: bun version $actual_bun differs from .bun-version ($expected_bun)" >&2
+fi
+agy_ver="missing"
+if command -v agy >/dev/null 2>&1; then
+  agy_ver=$(agy --version)
+elif [[ "${ALLOW_MISSING_AGY:-0}" == "1" ]]; then
+  echo "warning: agy not found on PATH (ALLOW_MISSING_AGY=1)" >&2
+  agy_ver="skipped (ALLOW_MISSING_AGY=1)"
+else
+  echo "missing required tool on PATH: agy" >&2
+  exit 1
+fi
+printf 'bun: %s\nnode: %s\nagy: %s\n' "$actual_bun" "$(node --version)" "$agy_ver"
 
-shopt -s nullglob
-ts_lib=$(
-  pick_first_file "$bun_cache"/typescript@6.*/lib/typescript.js \
-    || pick_first_file "$bun_cache"/typescript@5.*/lib/typescript.js \
-    || true
-)
-shopt -u nullglob
+ts_lib=""
+if [[ -n "${TS_LIB:-}" ]]; then
+  if [[ ! -f "$TS_LIB" ]]; then
+    echo "TS_LIB file not found: $TS_LIB" >&2
+    exit 1
+  fi
+  ts_lib="$TS_LIB"
+else
+  shopt -s nullglob
+  ts_lib=$(
+    pick_first_file "$bun_cache"/typescript@6.*/lib/typescript.js \
+      || pick_first_file "$bun_cache"/typescript@5.*/lib/typescript.js \
+      || true
+  )
+  shopt -u nullglob
+fi
 
 echo "[2/8] Verify ESM bundles match src"
 ./scripts/build.sh "$scratch/dist"
@@ -58,7 +95,7 @@ if [[ -L dist || ! -d dist ]]; then
 fi
 shopt -s nullglob dotglob
 for existing in dist/*; do
-  base=$(basename "$existing")
+  base=$(basename -- "$existing")
   if [[ "$base" != "hook.mjs" && "$base" != "cli.mjs" ]]; then
     echo "unexpected artifact in dist/: $existing (run ./scripts/build.sh)" >&2
     exit 1
@@ -76,7 +113,7 @@ for entry in hook cli; do
     echo "missing or empty fresh bundle: $fresh" >&2
     exit 1
   fi
-  if ! cmp -s "$bundle" "$fresh"; then
+  if ! cmp -s -- "$bundle" "$fresh"; then
     echo "stale bundle: $bundle does not match src (run ./scripts/build.sh)" >&2
     exit 1
   fi
@@ -116,9 +153,26 @@ for (const file of ["dist/hook.mjs", "dist/cli.mjs"]) {
     };
     visit(sf);
   } else {
-    const staticRe = /(?:^|\n)\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
+    if (/\b(?:__)?require\s*\(/.test(text)) {
+      console.error(`forbidden CJS require() call in ESM bundle ${file}`);
+      process.exit(1);
+    }
+    const staticRe = /(?:^|[\n;])\s*import\s+(?:[^;"'\'']*?\bfrom\s+)?["'\'']([^"'\'']+)["'\'']/g;
     for (const m of text.matchAll(staticRe)) {
       specs.push(m[1]);
+    }
+    const reexportRe = /(?:^|[\n;])\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["'\'']([^"'\'']+)["'\'']/g;
+    for (const m of text.matchAll(reexportRe)) {
+      specs.push(m[1]);
+    }
+    const dynImportRe = /\bimport\s*\(([^)]*)\)/g;
+    for (const m of text.matchAll(dynImportRe)) {
+      const lit = /^\s*["'\'']([^"'\'']+)["'\'']\s*$/.exec(m[1]);
+      if (!lit) {
+        console.error(`non-literal dynamic import in ${file}`);
+        process.exit(1);
+      }
+      specs.push(lit[1]);
     }
   }
   if (specs.length === 0) {
@@ -135,11 +189,12 @@ for (const file of ["dist/hook.mjs", "dist/cli.mjs"]) {
 ' "$ts_lib"
 
 echo "[3/8] Strict Antigravity plugin validation"
-if ! HOME="$scratch" agy plugin validate --strict --json "$root" >"$scratch/validate.json"; then
-  cat "$scratch/validate.json" >&2 || true
-  exit 1
-fi
-node -e '
+if command -v agy >/dev/null 2>&1; then
+  if ! HOME="$scratch" agy plugin validate --strict --json "$root" >"$scratch/validate.json"; then
+    cat -- "$scratch/validate.json" >&2 || true
+    exit 1
+  fi
+  node -e '
 const fs = require("node:fs");
 const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 const checks = [
@@ -156,9 +211,12 @@ if (checks.some((ok) => !ok)) {
   process.exit(1);
 }
 ' "$scratch/validate.json"
+else
+  echo "warning: skipping agy plugin validate (ALLOW_MISSING_AGY=1)" >&2
+fi
 
 echo "[4/8] No-rules and drift check"
-for forbidden in rules AGENTS.md GEMINI.md CLAUDE.md mcp.json .mcp.json mcp_config.json agents; do
+for forbidden in rules AGENTS.md GEMINI.md CLAUDE.md mcp.json .mcp.json mcp_config.json agents tasks; do
   if [[ -e "$root/$forbidden" || -L "$root/$forbidden" ]]; then
     echo "forbidden plugin artifact present: $forbidden" >&2
     exit 1
@@ -171,7 +229,61 @@ fi
 node -e '
 const fs = require("node:fs");
 const path = require("node:path");
+const rootReal = fs.realpathSync(".");
+const assertInsideRoot = (relPath, label) => {
+  if (typeof relPath !== "string" || relPath === "" || relPath.startsWith("/") || relPath.includes("..")) {
+    console.error(`unsafe ${label} path: ${String(relPath)}`);
+    process.exit(1);
+  }
+  const resolved = path.resolve(relPath);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    console.error(`${label} path missing or not a file: ${relPath}`);
+    process.exit(1);
+  }
+  const real = fs.realpathSync(resolved);
+  if (!real.startsWith(rootReal + path.sep)) {
+    console.error(`${label} path escapes repo root: ${relPath} -> ${real}`);
+    process.exit(1);
+  }
+  return resolved;
+};
+
+const sharedSrc = fs.readFileSync("src/shared.ts", "utf8");
+const pluginNameMatch = /export\s+const\s+PLUGIN_NAME\s*=\s*["'\'']([^"'\'']+)["'\'']/.exec(sharedSrc);
+const pluginVersionMatch = /export\s+const\s+PLUGIN_VERSION\s*=\s*["'\'']([^"'\'']+)["'\'']/.exec(sharedSrc);
+if (!pluginNameMatch || !pluginVersionMatch) {
+  console.error("failed to parse PLUGIN_NAME or PLUGIN_VERSION from src/shared.ts");
+  process.exit(1);
+}
+const pluginDoc = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+if (pluginDoc.name !== pluginNameMatch[1] || pluginDoc.version !== pluginVersionMatch[1]) {
+  console.error(`plugin.json drift: expected ${pluginNameMatch[1]}@${pluginVersionMatch[1]}, got ${pluginDoc.name}@${pluginDoc.version}`);
+  process.exit(1);
+}
+const logoPath = assertInsideRoot(pluginDoc.logo, "plugin.json.logo");
+if (fs.statSync(logoPath).size === 0) {
+  console.error("plugin.json.logo is empty");
+  process.exit(1);
+}
+if (!Array.isArray(pluginDoc.suggestedPrompts) || pluginDoc.suggestedPrompts.length === 0) {
+  console.error("plugin.json.suggestedPrompts must be a non-empty array");
+  process.exit(1);
+}
+for (const prompt of pluginDoc.suggestedPrompts) {
+  const m = typeof prompt === "string" ? /^\/([a-zA-Z0-9_-]+)(?:\s|$)/.exec(prompt.trim()) : null;
+  if (!m) {
+    console.error(`invalid suggestedPrompt entry: ${String(prompt)}`);
+    process.exit(1);
+  }
+  assertInsideRoot(path.join("skills", m[1], "SKILL.md"), `suggestedPrompt ${prompt}`);
+}
+
 const hooksDoc = JSON.parse(fs.readFileSync("hooks.json", "utf8"));
+const hookRoots = Object.keys(hooksDoc);
+if (hookRoots.length !== 1 || hookRoots[0] !== pluginDoc.name) {
+  console.error(`hooks.json root keys mismatch: expected [${pluginDoc.name}], got ${JSON.stringify(hookRoots)}`);
+  process.exit(1);
+}
 const commands = [];
 const collect = (node) => {
   if (Array.isArray(node)) {
@@ -192,12 +304,12 @@ let checkedPaths = 0;
 for (const cmd of commands) {
   for (const tok of cmd.split(/\s+/)) {
     const clean = tok.replace(/^["'\'']|["'\'']$/g, "");
-    if (clean.startsWith("./") || clean.startsWith("../")) {
-      const target = path.resolve(clean);
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-        console.error(`hooks.json command path missing on disk: ${clean}`);
-        process.exit(1);
-      }
+    if (clean.includes("..")) {
+      console.error(`disallowed parent traversal in hooks.json command: ${clean}`);
+      process.exit(1);
+    }
+    if (clean.startsWith("./")) {
+      assertInsideRoot(clean, "hooks.json command");
       checkedPaths += 1;
     }
   }
@@ -206,6 +318,7 @@ if (checkedPaths < 2) {
   console.error("no relative hook entrypoints verified in hooks.json");
   process.exit(1);
 }
+
 const configSrc = fs.readFileSync("src/config.ts", "utf8");
 const keyMatch = /export\s+const\s+CONFIG_KEYS[^=]*=\s*Object\.freeze\(\s*\[([\s\S]*?)\]\s*\)/.exec(configSrc);
 if (!keyMatch) {
@@ -224,6 +337,33 @@ for (const key of keys) {
     process.exit(1);
   }
 }
+
+const cliSrc = fs.readFileSync("src/cli.ts", "utf8");
+const handlersMatch = /const\s+COMMAND_HANDLERS[^=]*=\s*new\s+Map[^\(]*\(\s*\[([\s\S]*?)\]\s*\)/.exec(cliSrc);
+if (!handlersMatch) {
+  console.error("failed to locate COMMAND_HANDLERS in src/cli.ts");
+  process.exit(1);
+}
+const subcommands = [...handlersMatch[1].matchAll(/\[\s*["'\'']([a-zA-Z0-9_-]+)["'\'']\s*,/g)].map((m) => m[1]);
+if (subcommands.length === 0) {
+  console.error("parsed empty COMMAND_HANDLERS from src/cli.ts");
+  process.exit(1);
+}
+const rtkSkill = fs.readFileSync("skills/rtk/SKILL.md", "utf8");
+const rtkGainSkill = fs.readFileSync("skills/rtk-gain/SKILL.md", "utf8");
+for (const sub of subcommands) {
+  if (!new RegExp(`\\b${sub}\\b`).test(readme)) {
+    console.error(`CLI subcommand missing from README.md: ${sub}`);
+    process.exit(1);
+  }
+  const targetSkill = sub === "gain" ? rtkGainSkill : rtkSkill;
+  const targetName = sub === "gain" ? "skills/rtk-gain/SKILL.md" : "skills/rtk/SKILL.md";
+  if (!new RegExp(`\\b${sub}\\b`).test(targetSkill)) {
+    console.error(`CLI subcommand missing from ${targetName}: ${sub}`);
+    process.exit(1);
+  }
+}
+
 for (const doc of ["README.md", "skills/rtk/SKILL.md", "skills/rtk-gain/SKILL.md"]) {
   const text = fs.readFileSync(doc, "utf8");
   if (text.includes("\u2014")) {
@@ -253,18 +393,31 @@ if [[ -z "$tsc_bin" || ! -f "$tsc_bin" ]]; then
   echo "TypeScript compiler not found" >&2
   exit 1
 fi
-if [[ "$tsc_bin" == *.js ]]; then
-  node "$tsc_bin" -p tsconfig.json --noEmit
-elif [[ "$(basename "$(dirname "$tsc_bin")")" == "lib" ]]; then
-  "$tsc_bin" -p tsconfig.json --noEmit
-elif [[ -f "$(dirname "$tsc_bin")/../lib/tsc.js" ]] && head -c 2 "$tsc_bin" | grep -q '^#!'; then
-  node "$(dirname "$tsc_bin")/../lib/tsc.js" -p tsconfig.json --noEmit
+tsc_real=$(readlink -f -- "$tsc_bin")
+if [[ "$tsc_real" == *.js ]]; then
+  node "$tsc_real" -p tsconfig.json --noEmit
+elif [[ "$(basename -- "$(dirname -- "$tsc_real")")" == "lib" ]]; then
+  "$tsc_real" -p tsconfig.json --noEmit
+elif [[ -f "$(dirname -- "$tsc_real")/../lib/tsc.js" ]] && head -c 2 "$tsc_real" | grep -q '^#!'; then
+  node "$(dirname -- "$tsc_real")/../lib/tsc.js" -p tsconfig.json --noEmit
 else
-  "$tsc_bin" -p tsconfig.json --noEmit
+  "$tsc_real" -p tsconfig.json --noEmit
 fi
 
 echo "[6/8] Behavioral and e2e test suite"
-HOME="$scratch" AGY_RTK_DATA_DIR="$scratch/data" bun test
+env \
+  -u RTK_DISABLED \
+  -u RTK_BIN \
+  -u ANTHROPIC_BASE_URL \
+  -u RTK_PROXY_BIND \
+  -u PLUGIN_DATA \
+  -u HTTP_PROXY \
+  -u HTTPS_PROXY \
+  -u ALL_PROXY \
+  -u NODE_USE_ENV_PROXY \
+  HOME="$scratch" \
+  AGY_RTK_DATA_DIR="$scratch/data" \
+  bun test
 
 echo "[7/8] Refused-construct scan (any, !, as unknown as)"
 if [[ -n "$ts_lib" ]]; then
@@ -348,7 +501,7 @@ fi
 echo "[8/8] Sloplint check"
 if command -v sloplint >/dev/null 2>&1; then
   if ! sloplint check --format json src tests >"$scratch/sloplint.json"; then
-    cat "$scratch/sloplint.json" >&2 || true
+    cat -- "$scratch/sloplint.json" >&2 || true
     exit 1
   fi
   node -e '
@@ -358,7 +511,18 @@ if (!Array.isArray(report.findings) || report.findings.length > 0) {
   console.error("sloplint findings:", JSON.stringify(report.findings, null, 2));
   process.exit(1);
 }
+const files = report.summary?.files;
+const skipped = report.summary?.skipped;
+if (typeof files !== "number" || files <= 0 || skipped !== 0) {
+  console.error("unexpected sloplint summary:", JSON.stringify(report.summary));
+  process.exit(1);
+}
 ' "$scratch/sloplint.json"
+elif [[ "${ALLOW_MISSING_SLOPLINT:-0}" == "1" ]]; then
+  echo "warning: skipping sloplint check (ALLOW_MISSING_SLOPLINT=1)" >&2
+else
+  echo "missing required tool on PATH: sloplint (set ALLOW_MISSING_SLOPLINT=1 to skip)" >&2
+  exit 1
 fi
 
 echo "verify ok"
