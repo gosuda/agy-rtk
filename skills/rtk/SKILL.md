@@ -1,32 +1,30 @@
 ---
 name: rtk
-description: Manage agy-rtk plugin status, health checks, configuration, command rewrites, transcript discovery, and raw output recall. Use when the user runs /rtk or asks to inspect or configure RTK rewriting.
+description: Inspect agy-rtk plugin status, run health diagnostics, read or update plugin settings, test command rewrites, scan transcripts for missed savings, and recall unfiltered output. Use when the user runs /rtk or asks to inspect or configure RTK rewriting. Not for token-savings reports or compression history: use rtk-gain.
 ---
 
 # RTK Companion CLI
 
-Use this skill to run `agy-rtk` companion diagnostics and settings commands on demand.
+Run `agy-rtk` diagnostics, settings changes, rewrite checks, transcript scans, and raw output recall on demand.
 
 ## Resolve the CLI path
 
-Locate `<plugin_root>` two directories above this `SKILL.md` file directory (`<plugin_root>/skills/rtk/SKILL.md` -> `<plugin_root>/dist/cli.mjs`).
-Run the CLI with Node:
+Resolve `<plugin_root>` two directories above this `SKILL.md` file (`<plugin_root>/skills/rtk/SKILL.md` -> `<plugin_root>/dist/cli.mjs`) and run commands with Node:
 
 ```bash
 node "<plugin_root>/dist/cli.mjs" <subcommand> [args]
 ```
 
-## Subcommands
+## Subcommands and guardrails
 
-Run the subcommand that matches the user request:
+Choose the subcommand matching the request:
 
-- `status`: Show plugin state, resolved `rtk` binary path, capability status, and active config.
-- `doctor`: Verify `rtk` binary availability, version, hook readiness, and `tee` recovery configuration.
-- `config get [key]`: Print the entire plugin config or one setting.
-- `config set <key> <value>`: Update a setting in `$PLUGIN_DATA` config storage.
-- `config reset`: Reset plugin settings to defaults.
-- `check "<command>"`: Test whether `rtk rewrite` rewrites a shell command and show the rewritten form.
-- `discover [--limit 20] [--json]`: Scan Antigravity `transcript.jsonl` files for unrewritten commands that could save tokens.
-- `recall <hash>`: Recover the full unfiltered output saved by RTK `tee` for a previous command hash.
+- Read-only diagnostics: `status [--json]` prints plugin state, active config, resolved `rtk` path, capabilities, and loopback proxy health; `doctor [--json]` runs the same checks and exits `1` when `rtk` or config health fails.
+- Dry-run check: `check "<command>"` evaluates the `PreToolUse` rewrite pipeline on a synthetic `run_command` call and prints `rewrite`, `passthrough`, or `deny`.
+- Transcript scan: `discover [--limit <n>] [--transcript <path>] [--json]` scans Antigravity `transcript.jsonl` files for unrewritten commands that RTK can compress; `--transcript` may repeat.
+- Output recovery: `recall <hash>` forwards to `rtk recall <hash>` to recover unfiltered command output saved by RTK.
+- Settings: `config get [key]` reads active settings; run `config set <key> <value>` or `config reset [key]` only when the user explicitly requests a setting change.
 
-Present command results directly. If `rtk` is missing or incompatible, report the exact `doctor` or `status` output.
+## Failure and finish criteria
+
+If Node exits nonzero, report the exact `stderr` or `doctor` output instead of guessing or modifying config files unasked. Finish once the requested command output or confirmed setting update is presented directly.

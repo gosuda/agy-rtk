@@ -1,34 +1,36 @@
 ---
 name: rtk-gain
-description: Show RTK token savings, history, and compression ratios across commands. Use when the user runs /rtk-gain or asks how many tokens RTK saved.
+description: Run RTK token-savings reports, command history, time breakdowns, parse failures, and recall efficiency metrics via agy-rtk. Use when the user runs /rtk-gain or asks how many tokens RTK saved. Not for plugin health checks, config edits, rewrite testing, or transcript discovery: use rtk.
 ---
 
 # RTK Token Savings
 
-Use this skill to inspect RTK command compression metrics and savings history.
+Query RTK command compression metrics and savings history through the `agy-rtk` companion CLI.
 
 ## Resolve the CLI path
 
-Locate `<plugin_root>` two directories above this `SKILL.md` file directory (`<plugin_root>/skills/rtk-gain/SKILL.md` -> `<plugin_root>/dist/cli.mjs`).
-Run `gain` with Node:
+Resolve `<plugin_root>` two directories above this `SKILL.md` file (`<plugin_root>/skills/rtk-gain/SKILL.md` -> `<plugin_root>/dist/cli.mjs`) and invoke `gain` with Node:
 
 ```bash
-node "<plugin_root>/dist/cli.mjs" gain [flags]
+node "<plugin_root>/dist/cli.mjs" gain --text
 ```
 
-## Flags
+Always pass `--text` for static plain-text output or `--format json` for JSON output. Bare `rtk gain` auto-launches the interactive `--watch` TUI whenever `rtk llm-proxy` is active; never pass `--watch`.
 
-Pass the flags that match the requested scope:
+## Supported scope flags
 
-- `--history`: List recent rewritten commands and individual savings.
-- `--daily`: Group savings by day.
-- `--weekly`: Group savings by week.
-- `--monthly`: Group savings by month.
-- `--all`: Include full summary and time breakdowns.
-- `--json`: Output machine-readable JSON.
+Append the flags that match the user request:
 
-## Interpret the metrics
+- `--text`: Force static text summary (default safe view).
+- `--history`: Show recent rewritten commands and savings.
+- `--daily`, `--weekly`, `--monthly`, `--all`: Group savings by period or print all breakdowns.
+- `--project`: Filter metrics to the current working directory.
+- `--format json`: Emit machine-readable JSON (or `--format csv` / `--format text`).
+- `--failures`: List commands that fell back to raw execution.
+- `--recalls`: Show recall efficiency per filter.
 
-Report raw output size, compressed output size, and compression ratio accurately.
-Note that RTK estimates token counts from byte length using `bytes / 4`.
-Savings apply to shell command stdout and stderr captured through `rtk`, not to unrelated model context.
+Never pass `--reset` unless the user explicitly asks to clear stored savings statistics.
+
+## Interpret metrics and finish
+
+Report raw byte or token totals, compressed totals, and savings percentages from the command output; note that RTK estimates token counts from byte length (`bytes / 4`) on commands executed through `rtk`, not unrelated model context. If `gain` exits nonzero, report the exact `stderr` message and suggest running `/rtk doctor`. Finish once the metrics or exact failure output are presented.

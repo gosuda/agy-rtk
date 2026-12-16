@@ -1,0 +1,1770 @@
+// src/cli.ts
+import { realpathSync } from "node:fs";
+import * as path4 from "node:path";
+import { fileURLToPath } from "node:url";
+
+// src/config.ts
+import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import * as path from "node:path";
+var PLUGIN_NAME = "agy-rtk";
+var CONFIG_KEYS = Object.freeze([
+  "rewrite_enabled",
+  "session_health",
+  "session_awareness",
+  "awareness_level",
+  "off_path_shim",
+  "rtk_bin",
+  "hook_timeout_ms"
+]);
+var DEFAULT_CONFIG = Object.freeze({
+  rewrite_enabled: true,
+  session_health: true,
+  session_awareness: true,
+  awareness_level: "default",
+  off_path_shim: true,
+  rtk_bin: "",
+  hook_timeout_ms: 2500
+});
+var CONFIG_KEY_SET = new Set(CONFIG_KEYS);
+var BOOLEAN_KEY_SET = new Set([
+  "rewrite_enabled",
+  "session_health",
+  "session_awareness",
+  "off_path_shim"
+]);
+var SURFACE_DIRS = ["antigravity-cli", "antigravity", "antigravity-ide"];
+var LOCK_STALE_MS = 1e4;
+var LOCK_TIMEOUT_MS = 2000;
+var LOCK_BACKOFF_MIN_MS = 15;
+var LOCK_BACKOFF_MAX_MS = 35;
+var MIN_HOOK_TIMEOUT_MS = 200;
+var MAX_HOOK_TIMEOUT_MS = 9000;
+function isPlainObject(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function getErrorCode(err) {
+  if (typeof err !== "object" || err === null || !("code" in err)) {
+    return;
+  }
+  return typeof err.code === "string" ? err.code : undefined;
+}
+function formatErrorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+async function unlinkIgnoringMissing(filePath) {
+  try {
+    await unlink(filePath);
+  } catch (err) {
+    if (getErrorCode(err) !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+function isConfigKey(key) {
+  return CONFIG_KEY_SET.has(key);
+}
+function isBooleanConfigKey(key) {
+  return BOOLEAN_KEY_SET.has(key);
+}
+function isAwarenessLevel(value) {
+  return value === "default" || value === "high" || value === "full";
+}
+function isValidRtkBin(value) {
+  if (typeof value !== "string" || value.includes("\x00")) {
+    return false;
+  }
+  return value === "" || value.trim().length > 0 && path.isAbsolute(value);
+}
+function isValidHookTimeout(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= MIN_HOOK_TIMEOUT_MS && value <= MAX_HOOK_TIMEOUT_MS;
+}
+function assignConfigValue(target, key, value) {
+  if (isBooleanConfigKey(key)) {
+    if (typeof value !== "boolean") {
+      return `invalid value for ${key}: expected boolean`;
+    }
+    target[key] = value;
+    return;
+  }
+  if (key === "awareness_level") {
+    if (!isAwarenessLevel(value)) {
+      return `invalid value for awareness_level: expected default, high, or full`;
+    }
+    target.awareness_level = value;
+    return;
+  }
+  if (key === "rtk_bin") {
+    if (!isValidRtkBin(value)) {
+      return `invalid value for rtk_bin: expected empty string or absolute path`;
+    }
+    target.rtk_bin = value;
+    return;
+  }
+  if (!isValidHookTimeout(value)) {
+    return `invalid value for hook_timeout_ms: expected integer in ${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}`;
+  }
+  target.hook_timeout_ms = value;
+  return;
+}
+function parseConfig(raw) {
+  if (raw === undefined) {
+    return { config: { ...DEFAULT_CONFIG }, issues: [] };
+  }
+  if (!isPlainObject(raw)) {
+    return { config: { ...DEFAULT_CONFIG }, issues: ["config root must be a JSON object"] };
+  }
+  const config = { ...DEFAULT_CONFIG };
+  const issues = [];
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isConfigKey(key)) {
+      issues.push(`unknown config key: ${key}`);
+      continue;
+    }
+    const issue = assignConfigValue(config, key, value);
+    if (issue !== undefined) {
+      issues.push(issue);
+    }
+  }
+  return { config, issues };
+}
+function resolveHomeDir(env) {
+  const home = env["HOME"]?.trim();
+  if (home) {
+    return home;
+  }
+  const userProfile = env["USERPROFILE"]?.trim();
+  return userProfile || homedir();
+}
+function readConfigMtime(dir) {
+  try {
+    const st = statSync(path.join(dir, "config.json"));
+    return st.isFile() ? st.mtimeMs : undefined;
+  } catch {
+    return;
+  }
+}
+function resolveDataDir(env = process.env) {
+  const explicitDir = env["AGY_RTK_DATA_DIR"]?.trim();
+  if (explicitDir) {
+    return explicitDir;
+  }
+  const pluginData = env["PLUGIN_DATA"]?.trim();
+  if (pluginData) {
+    return pluginData;
+  }
+  const home = resolveHomeDir(env);
+  const candidates = SURFACE_DIRS.map((surface) => path.join(home, ".gemini", surface, "plugin_data", PLUGIN_NAME));
+  let bestDir;
+  let bestMtime = Number.NEGATIVE_INFINITY;
+  for (const dir of candidates) {
+    const mtime = readConfigMtime(dir);
+    if (mtime !== undefined && mtime > bestMtime) {
+      bestMtime = mtime;
+      bestDir = dir;
+    }
+  }
+  return bestDir ?? path.join(home, ".gemini", SURFACE_DIRS[0], "plugin_data", PLUGIN_NAME);
+}
+async function tryAcquireLockOnce(lockPath) {
+  try {
+    const handle = await open(lockPath, "wx", 384);
+    try {
+      await handle.writeFile(`${process.pid}
+`, "utf8");
+      await handle.close();
+      return true;
+    } catch (err) {
+      await handle.close().catch(() => {
+        return;
+      });
+      await unlinkIgnoringMissing(lockPath).catch(() => {
+        return;
+      });
+      throw err;
+    }
+  } catch (err) {
+    if (getErrorCode(err) === "EEXIST") {
+      return false;
+    }
+    throw err;
+  }
+}
+async function waitOrEvictLock(lockPath, deadline) {
+  try {
+    const st = await stat(lockPath);
+    if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+      await unlinkIgnoringMissing(lockPath);
+      return;
+    }
+  } catch (err) {
+    if (getErrorCode(err) === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    throw new Error(`Timed out acquiring lock: ${lockPath}`);
+  }
+  const jitter = LOCK_BACKOFF_MIN_MS + Math.floor(Math.random() * (LOCK_BACKOFF_MAX_MS - LOCK_BACKOFF_MIN_MS + 1));
+  await sleep(Math.min(remaining, jitter));
+}
+async function withFileLock(lockPath, work) {
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (!await tryAcquireLockOnce(lockPath)) {
+    await waitOrEvictLock(lockPath, deadline);
+  }
+  try {
+    return await work();
+  } finally {
+    await unlinkIgnoringMissing(lockPath);
+  }
+}
+async function atomicWriteJson(filePath, value) {
+  const serialized = JSON.stringify(value, null, 2);
+  if (serialized === undefined) {
+    throw new TypeError("Value is not JSON-serializable");
+  }
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  try {
+    await writeFile(tmpPath, `${serialized}
+`, "utf8");
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlinkIgnoringMissing(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+async function loadConfig(dataDir) {
+  const configPath = path.join(dataDir, "config.json");
+  let rawText;
+  try {
+    rawText = await readFile(configPath, "utf8");
+  } catch (err) {
+    if (getErrorCode(err) === "ENOENT") {
+      return { config: { ...DEFAULT_CONFIG }, issues: [] };
+    }
+    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to read config.json: ${formatErrorMessage(err)}`] };
+  }
+  try {
+    return parseConfig(JSON.parse(rawText));
+  } catch (err) {
+    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to parse config.json: ${formatErrorMessage(err)}`] };
+  }
+}
+async function readSanitizedRawConfig(configPath) {
+  let rawText;
+  try {
+    rawText = await readFile(configPath, "utf8");
+  } catch {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {};
+  }
+  if (!isPlainObject(parsed)) {
+    return {};
+  }
+  const clean = {};
+  const scratch = { ...DEFAULT_CONFIG };
+  for (const [key, value] of Object.entries(parsed)) {
+    if (isConfigKey(key) && assignConfigValue(scratch, key, value) === undefined) {
+      clean[key] = scratch[key];
+    }
+  }
+  return clean;
+}
+function coerceBooleanCli(key, rawValue) {
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === "true") {
+    return { ok: true, value: true };
+  }
+  if (normalized === "false") {
+    return { ok: true, value: false };
+  }
+  return { ok: false, error: `invalid value for ${key}: expected true or false` };
+}
+function coerceRtkBinCli(rawValue) {
+  if (rawValue === "") {
+    return { ok: true, value: "" };
+  }
+  const trimmed = rawValue.trim();
+  if (trimmed.length > 0 && path.isAbsolute(trimmed) && !trimmed.includes("\x00")) {
+    return { ok: true, value: trimmed };
+  }
+  return { ok: false, error: "invalid value for rtk_bin: expected empty string or absolute path" };
+}
+function coerceTimeoutCli(rawValue) {
+  const trimmed = rawValue.trim();
+  const rangeMsg = `invalid value for hook_timeout_ms: expected integer in ${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}`;
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, error: rangeMsg };
+  }
+  const parsed = Number(trimmed);
+  if (!isValidHookTimeout(parsed)) {
+    return { ok: false, error: rangeMsg };
+  }
+  return { ok: true, value: parsed };
+}
+function coerceCliValue(key, rawValue) {
+  if (isBooleanConfigKey(key)) {
+    return coerceBooleanCli(key, rawValue);
+  }
+  if (key === "awareness_level") {
+    const trimmed = rawValue.trim();
+    if (!isAwarenessLevel(trimmed)) {
+      return { ok: false, error: "invalid value for awareness_level: expected default, high, or full" };
+    }
+    return { ok: true, value: trimmed };
+  }
+  if (key === "rtk_bin") {
+    return coerceRtkBinCli(rawValue);
+  }
+  return coerceTimeoutCli(rawValue);
+}
+function validateSetRequest(key, rawValue) {
+  if (key === undefined || !isConfigKey(key)) {
+    return {
+      ok: false,
+      error: key === undefined ? "missing config key" : `unknown config key: ${key}`
+    };
+  }
+  if (rawValue === undefined) {
+    return { ok: false, error: `missing value for config key: ${key}` };
+  }
+  const coerced = coerceCliValue(key, rawValue);
+  return coerced.ok ? { ok: true, key, value: coerced.value } : coerced;
+}
+function formatAllConfigText(config, issues) {
+  const lines = CONFIG_KEYS.map((k) => `${k} = ${JSON.stringify(config[k])}`);
+  if (issues.length > 0) {
+    lines.push("issues:");
+    for (const issue of issues) {
+      lines.push(`- ${issue}`);
+    }
+  }
+  return lines.join(`
+`);
+}
+async function executeConfigGet(dataDir, key) {
+  const { config, issues } = await loadConfig(dataDir);
+  if (key === undefined) {
+    return { ok: true, text: formatAllConfigText(config, issues), config };
+  }
+  if (!isConfigKey(key)) {
+    return { ok: false, text: `unknown config key: ${key}`, config };
+  }
+  return { ok: true, text: `${key} = ${JSON.stringify(config[key])}`, config };
+}
+async function executeConfigSet(dataDir, key, rawValue) {
+  const validated = validateSetRequest(key, rawValue);
+  if (!validated.ok) {
+    const { config } = await loadConfig(dataDir);
+    return { ok: false, text: validated.error, config };
+  }
+  const configPath = path.join(dataDir, "config.json");
+  const lockPath = path.join(dataDir, "config.json.lock");
+  return withFileLock(lockPath, async () => {
+    const next = await readSanitizedRawConfig(configPath);
+    next[validated.key] = validated.value;
+    await atomicWriteJson(configPath, next);
+    const { config } = parseConfig(next);
+    return { ok: true, text: `${validated.key} = ${JSON.stringify(config[validated.key])}`, config };
+  });
+}
+async function executeConfigReset(dataDir, key) {
+  if (key !== undefined && !isConfigKey(key)) {
+    const { config } = await loadConfig(dataDir);
+    return { ok: false, text: `unknown config key: ${key}`, config };
+  }
+  const configPath = path.join(dataDir, "config.json");
+  const lockPath = path.join(dataDir, "config.json.lock");
+  return withFileLock(lockPath, async () => {
+    if (key === undefined) {
+      await atomicWriteJson(configPath, {});
+      return { ok: true, text: "reset all config keys to defaults", config: { ...DEFAULT_CONFIG } };
+    }
+    const next = await readSanitizedRawConfig(configPath);
+    delete next[key];
+    await atomicWriteJson(configPath, next);
+    const { config } = parseConfig(next);
+    return { ok: true, text: `${key} = ${JSON.stringify(config[key])}`, config };
+  });
+}
+async function executeConfigAction(dataDir, action, key, rawValue) {
+  switch (action) {
+    case "get":
+      return executeConfigGet(dataDir, key);
+    case "set":
+      return executeConfigSet(dataDir, key, rawValue);
+    case "reset":
+      return executeConfigReset(dataDir, key);
+  }
+}
+function parseBinFlags(raw) {
+  const isRtkTokenKiller = raw["isRtkTokenKiller"];
+  const hasAntigravityHook = raw["hasAntigravityHook"];
+  const hasRewrite = raw["hasRewrite"];
+  const hasLlmProxy = raw["hasLlmProxy"];
+  if (typeof isRtkTokenKiller !== "boolean" || typeof hasAntigravityHook !== "boolean" || typeof hasRewrite !== "boolean" || typeof hasLlmProxy !== "boolean") {
+    return null;
+  }
+  return { isRtkTokenKiller, hasAntigravityHook, hasRewrite, hasLlmProxy };
+}
+function parseBinCapabilities(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const bin = raw["bin"];
+  const version = raw["version"];
+  const mtimeMs = raw["mtimeMs"];
+  const size = raw["size"];
+  if (typeof bin !== "string" || typeof version !== "string") {
+    return null;
+  }
+  if (typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs)) {
+    return null;
+  }
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) {
+    return null;
+  }
+  const flags = parseBinFlags(raw);
+  if (flags === null) {
+    return null;
+  }
+  return {
+    bin,
+    mtimeMs,
+    size,
+    version,
+    isRtkTokenKiller: flags.isRtkTokenKiller,
+    hasAntigravityHook: flags.hasAntigravityHook,
+    hasRewrite: flags.hasRewrite,
+    hasLlmProxy: flags.hasLlmProxy
+  };
+}
+async function readBinCache(dataDir, bin, statInfo) {
+  try {
+    const rawText = await readFile(path.join(dataDir, "bin-cache.json"), "utf8");
+    const parsed = JSON.parse(rawText);
+    const caps = parseBinCapabilities(parsed);
+    if (caps === null) {
+      return null;
+    }
+    const matches = caps.bin === bin && caps.mtimeMs === statInfo.mtimeMs && caps.size === statInfo.size;
+    return matches ? caps : null;
+  } catch {
+    return null;
+  }
+}
+async function writeBinCache(dataDir, caps) {
+  try {
+    await atomicWriteJson(path.join(dataDir, "bin-cache.json"), caps);
+  } catch {}
+}
+
+// src/discover.ts
+import { readdir, readFile as readFile2, stat as stat3 } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
+import * as path3 from "node:path";
+
+// src/rtk.ts
+import { execFile, spawn } from "node:child_process";
+import { accessSync, constants, statSync as statSync2 } from "node:fs";
+import { stat as stat2 } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import * as path2 from "node:path";
+var DEFAULT_MAX_BUFFER = 2 * 1024 * 1024;
+var PROBE_TIMEOUT_CAP_MS = 3000;
+var PROXY_HEALTH_TIMEOUT_MS = 150;
+var PROXY_POLL_INTERVAL_MS = 50;
+var PROXY_START_WAIT_MS = 700;
+var WIN_DEFAULT_PATHEXT = ".EXE;.CMD;.BAT;.COM";
+var REWRITE_ALLOW_REASON = "Rewritten by agy-rtk for token optimization.";
+var DEFAULT_DENY_REASON = "Blocked by RTK permission rule";
+var POSIX_SYSTEM_BIN_DIRS = [
+  "/home/linuxbrew/.linuxbrew/bin",
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  "/usr/bin"
+];
+var LOOPBACK_HOSTS = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+  "::1"
+]);
+function isPlainObject2(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function formatErrorMessage2(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function getEnvValue(env, name, platform) {
+  const direct = env[name];
+  if (direct !== undefined || platform !== "win32") {
+    return direct;
+  }
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) {
+      return env[key];
+    }
+  }
+  return;
+}
+function getExtensions(env, platform) {
+  if (platform !== "win32") {
+    return [""];
+  }
+  const raw = getEnvValue(env, "PATHEXT", platform);
+  const text = raw !== undefined && raw.trim() !== "" ? raw : WIN_DEFAULT_PATHEXT;
+  const rawList = text.split(";").map((ext) => ext.trim()).filter((ext) => ext !== "");
+  const baseList = rawList.length > 0 ? rawList : [".EXE", ".CMD", ".BAT", ".COM"];
+  const expanded = [];
+  for (const ext of baseList) {
+    if (!expanded.includes(ext)) {
+      expanded.push(ext);
+    }
+    const lower = ext.toLowerCase();
+    if (!expanded.includes(lower)) {
+      expanded.push(lower);
+    }
+  }
+  return expanded;
+}
+function getPathEntries(env, platform) {
+  const raw = getEnvValue(env, "PATH", platform);
+  if (raw === undefined || raw.trim() === "") {
+    return [];
+  }
+  const delim = platform === "win32" ? ";" : ":";
+  return raw.split(delim).map((entry) => entry.trim()).filter((entry) => entry !== "");
+}
+function isExecutableFile(filePath, platform) {
+  try {
+    if (!statSync2(filePath).isFile()) {
+      return false;
+    }
+    if (platform !== "win32") {
+      accessSync(filePath, constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function findExecutableInDir(dir, extensions, platform) {
+  for (const ext of extensions) {
+    const candidate = path2.join(dir, `rtk${ext}`);
+    if (isExecutableFile(candidate, platform)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function normalizeDirForCompare(dir, platform) {
+  const trimmed = dir.trim();
+  if (platform === "win32") {
+    const unified = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (/^[A-Za-z]:$/.test(unified)) {
+      return `${unified.toLowerCase()}/`;
+    }
+    return (unified === "" && trimmed.startsWith("/") ? "/" : unified).toLowerCase();
+  }
+  const stripped = trimmed.replace(/\/+$/, "");
+  return stripped === "" && trimmed.startsWith("/") ? "/" : stripped;
+}
+function isDirOnPath(dir, pathEntries, platform) {
+  const target = normalizeDirForCompare(dir, platform);
+  return pathEntries.some((entry) => normalizeDirForCompare(entry, platform) === target);
+}
+function isValidOverrideCandidate(candidate, extensions, platform) {
+  const pathMod = platform === "win32" ? path2.win32 : path2.posix;
+  if (!pathMod.isAbsolute(candidate)) {
+    return false;
+  }
+  const base = pathMod.basename(candidate);
+  const nameMatches = platform === "win32" ? extensions.some((ext) => base.toLowerCase() === `rtk${ext.toLowerCase()}`) : base === "rtk";
+  return nameMatches && isExecutableFile(candidate, platform);
+}
+function resolveOverrideCandidate(env, config, extensions, pathEntries, platform) {
+  const envBin = env["RTK_BIN"]?.trim() ?? "";
+  const cfgBin = config.rtk_bin.trim();
+  const candidate = envBin !== "" ? envBin : cfgBin;
+  if (candidate === "") {
+    return { resolved: null, rejectedOverride: null };
+  }
+  const source = envBin !== "" ? "RTK_BIN" : "config.rtk_bin";
+  if (!isValidOverrideCandidate(candidate, extensions, platform)) {
+    return {
+      resolved: null,
+      rejectedOverride: `${source}=${candidate} ignored (must be an absolute path to an executable file named rtk)`
+    };
+  }
+  const pathMod = platform === "win32" ? path2.win32 : path2.posix;
+  const onPath = isDirOnPath(pathMod.dirname(candidate), pathEntries, platform);
+  return {
+    resolved: { bin: candidate, source, onPath },
+    rejectedOverride: null
+  };
+}
+function collectFallbackDirs(env, platform) {
+  const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir2();
+  const dirs = [path2.join(home, ".cargo", "bin"), path2.join(home, ".local", "bin")];
+  if (platform !== "win32") {
+    dirs.push(...POSIX_SYSTEM_BIN_DIRS);
+    return dirs;
+  }
+  const localApp = getEnvValue(env, "LOCALAPPDATA", platform)?.trim() ?? "";
+  if (localApp !== "") {
+    dirs.push(path2.join(localApp, "cargo", "bin"));
+  }
+  for (const varName of ["ProgramFiles", "ProgramFiles(x86)"]) {
+    const val = getEnvValue(env, varName, platform)?.trim() ?? "";
+    if (val !== "") {
+      dirs.push(path2.join(val, "rtk"));
+    }
+  }
+  return dirs;
+}
+function resolveRtkBinary(env, config, platform = process.platform) {
+  const extensions = getExtensions(env, platform);
+  const pathEntries = getPathEntries(env, platform);
+  for (const dir of pathEntries) {
+    const match = findExecutableInDir(dir, extensions, platform);
+    if (match !== null) {
+      return { resolved: { bin: match, source: "PATH", onPath: true }, rejectedOverride: null };
+    }
+  }
+  const override = resolveOverrideCandidate(env, config, extensions, pathEntries, platform);
+  if (override.resolved !== null) {
+    return { resolved: override.resolved, rejectedOverride: null };
+  }
+  for (const dir of collectFallbackDirs(env, platform)) {
+    const match = findExecutableInDir(dir, extensions, platform);
+    if (match !== null) {
+      return {
+        resolved: { bin: match, source: "fallback", onPath: false },
+        rejectedOverride: override.rejectedOverride
+      };
+    }
+  }
+  return { resolved: null, rejectedOverride: override.rejectedOverride };
+}
+function classifyExecOutcome(err, timeoutMs, stdout, stderr) {
+  if (err === null) {
+    return { exitCode: 0, signal: null, timedOut: false, spawnError: null, stdout, stderr };
+  }
+  const timedOut = err.killed === true && timeoutMs !== undefined && timeoutMs > 0 && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+  if (timedOut) {
+    return {
+      exitCode: null,
+      signal: err.signal ?? null,
+      timedOut: true,
+      spawnError: null,
+      stdout,
+      stderr
+    };
+  }
+  if (typeof err.code === "number") {
+    return {
+      exitCode: err.code,
+      signal: err.signal ?? null,
+      timedOut: false,
+      spawnError: null,
+      stdout,
+      stderr
+    };
+  }
+  if (err.signal) {
+    return { exitCode: null, signal: err.signal, timedOut: false, spawnError: null, stdout, stderr };
+  }
+  return {
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    spawnError: err.message || String(err.code ?? "spawn failed"),
+    stdout,
+    stderr
+  };
+}
+function execSubprocess(bin, args, options = {}) {
+  return new Promise((resolve) => {
+    const execOpts = {
+      encoding: "utf8",
+      maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+      windowsHide: true,
+      ...options.cwd !== undefined ? { cwd: options.cwd } : {},
+      ...options.env !== undefined ? { env: options.env } : {},
+      ...options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}
+    };
+    try {
+      const child = execFile(bin, args, execOpts, (err, stdout, stderr) => {
+        resolve(classifyExecOutcome(err, options.timeoutMs, stdout, stderr));
+      });
+      if (child.stdin !== null) {
+        child.stdin.on?.("error", () => {
+          return;
+        });
+        if (options.stdinText !== undefined) {
+          child.stdin.write(options.stdinText);
+        }
+        child.stdin.end?.();
+      }
+    } catch (err) {
+      resolve({
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        spawnError: formatErrorMessage2(err),
+        stdout: "",
+        stderr: ""
+      });
+    }
+  });
+}
+function isProbeTransientFailure(res) {
+  return res.timedOut || res.spawnError !== null;
+}
+async function probeTokenKillerFlags(bin, timeoutMs) {
+  const [agyRes, rewriteRes, proxyRes] = await Promise.all([
+    execSubprocess(bin, ["hook", "antigravity", "--help"], { timeoutMs }),
+    execSubprocess(bin, ["rewrite", "--help"], { timeoutMs }),
+    execSubprocess(bin, ["llm-proxy", "--help"], { timeoutMs })
+  ]);
+  if ([agyRes, rewriteRes, proxyRes].some(isProbeTransientFailure)) {
+    return null;
+  }
+  return {
+    hasAntigravityHook: agyRes.exitCode === 0,
+    hasRewrite: rewriteRes.exitCode === 0,
+    hasLlmProxy: proxyRes.exitCode === 0
+  };
+}
+async function ensureRtkCapabilities(dataDir, bin, timeoutMs) {
+  let mtimeMs;
+  let size;
+  try {
+    const st = await stat2(bin);
+    if (!st.isFile()) {
+      return null;
+    }
+    mtimeMs = st.mtimeMs;
+    size = st.size;
+  } catch {
+    return null;
+  }
+  const cached = await readBinCache(dataDir, bin, { mtimeMs, size });
+  if (cached !== null) {
+    return cached;
+  }
+  const probeTimeout = Math.min(timeoutMs, PROBE_TIMEOUT_CAP_MS);
+  const verRes = await execSubprocess(bin, ["--version"], { timeoutMs: probeTimeout });
+  if (isProbeTransientFailure(verRes)) {
+    return null;
+  }
+  const version = verRes.stdout.trim().replace(/^rtk\s+/i, "") || "unknown";
+  const gainRes = await execSubprocess(bin, ["gain", "--help"], { timeoutMs: probeTimeout });
+  if (isProbeTransientFailure(gainRes)) {
+    return null;
+  }
+  const isRtkTokenKiller = gainRes.exitCode === 0;
+  const flags = isRtkTokenKiller ? await probeTokenKillerFlags(bin, probeTimeout) : { hasAntigravityHook: false, hasRewrite: false, hasLlmProxy: false };
+  if (flags === null) {
+    return null;
+  }
+  const caps = {
+    bin,
+    mtimeMs,
+    size,
+    version,
+    isRtkTokenKiller,
+    hasAntigravityHook: flags.hasAntigravityHook,
+    hasRewrite: flags.hasRewrite,
+    hasLlmProxy: flags.hasLlmProxy
+  };
+  await writeBinCache(dataDir, caps);
+  return caps;
+}
+function posixSingleQuote(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+function applyOffPathShim(rewritten, resolved, config, platform = process.platform) {
+  if (resolved.onPath) {
+    return { ok: true, command: rewritten };
+  }
+  if (platform === "win32" || !config.off_path_shim) {
+    return { ok: false, reason: "off-path-unshimmed" };
+  }
+  const quotedDir = posixSingleQuote(path2.dirname(resolved.bin));
+  return { ok: true, command: `export PATH="\${PATH:+$PATH:}"${quotedDir}; ${rewritten}` };
+}
+function stripBom(text) {
+  return text.replace(/^\uFEFF+/, "");
+}
+function isValidDirectory(dir) {
+  if (dir === undefined || dir.trim() === "") {
+    return false;
+  }
+  try {
+    return statSync2(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function makeAllowResponse(rewritten, params) {
+  const shimmed = applyOffPathShim(rewritten, params.resolved, params.config, params.platform);
+  if (!shimmed.ok) {
+    return {};
+  }
+  return {
+    decision: "allow",
+    reason: REWRITE_ALLOW_REASON,
+    overwrite: { CommandLine: shimmed.command }
+  };
+}
+function parseJsonObject(raw) {
+  const cleaned = stripBom(raw).trim();
+  if (cleaned === "") {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    return isPlainObject2(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+async function runAntigravityHook(params, validCwd) {
+  const res = await execSubprocess(params.resolved.bin, ["hook", "antigravity"], {
+    stdinText: params.rawPayload,
+    timeoutMs: params.config.hook_timeout_ms,
+    cwd: validCwd,
+    env: params.env
+  });
+  if (res.timedOut || res.spawnError !== null || res.exitCode !== 0) {
+    return {};
+  }
+  const parsed = parseJsonObject(res.stdout);
+  if (parsed === null) {
+    return {};
+  }
+  if (parsed["decision"] === "deny") {
+    const rawReason = parsed["reason"];
+    const reason = typeof rawReason === "string" && rawReason.trim() !== "" ? rawReason.trim() : DEFAULT_DENY_REASON;
+    return { decision: "deny", reason };
+  }
+  const overwrite = parsed["overwrite"];
+  if (!isPlainObject2(overwrite) || typeof overwrite["CommandLine"] !== "string") {
+    return {};
+  }
+  const rewritten = overwrite["CommandLine"].trim();
+  if (rewritten === "" || rewritten === params.commandLine) {
+    return {};
+  }
+  return makeAllowResponse(rewritten, params);
+}
+async function runFallbackRewrite(params, validCwd) {
+  if (params.commandLine.trimStart().startsWith("rtk ")) {
+    return {};
+  }
+  const res = await execSubprocess(params.resolved.bin, ["rewrite", "--", params.commandLine], {
+    timeoutMs: params.config.hook_timeout_ms,
+    cwd: validCwd,
+    env: params.env
+  });
+  if (res.timedOut || res.spawnError !== null) {
+    return {};
+  }
+  if (res.exitCode === 2) {
+    const msg = res.stdout.trim();
+    return msg !== "" ? { decision: "deny", reason: msg } : {};
+  }
+  if (res.exitCode !== 0 && res.exitCode !== 3) {
+    return {};
+  }
+  const rewritten = res.stdout.trim();
+  if (rewritten === "" || rewritten === params.commandLine) {
+    return {};
+  }
+  return makeAllowResponse(rewritten, params);
+}
+async function runPreToolRewrite(params) {
+  if (!params.caps.isRtkTokenKiller) {
+    return {};
+  }
+  const validCwd = isValidDirectory(params.cwd) ? params.cwd : undefined;
+  if (params.caps.hasAntigravityHook) {
+    return runAntigravityHook(params, validCwd);
+  }
+  if (params.caps.hasRewrite) {
+    return runFallbackRewrite(params, validCwd);
+  }
+  return {};
+}
+function pickNonEmptyString(obj, keys) {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim() !== "") {
+      return val;
+    }
+  }
+  return;
+}
+function extractCwd(parsed, args) {
+  const fromArgs = pickNonEmptyString(args, ["Cwd", "cwd"]);
+  if (fromArgs !== undefined) {
+    return fromArgs;
+  }
+  const fromRoot = pickNonEmptyString(parsed, ["cwd"]);
+  if (fromRoot !== undefined) {
+    return fromRoot;
+  }
+  const workspaces = parsed["workspacePaths"];
+  if (Array.isArray(workspaces) && typeof workspaces[0] === "string" && workspaces[0].trim() !== "") {
+    return workspaces[0];
+  }
+  return;
+}
+function extractToolArgs(toolCall) {
+  if (isPlainObject2(toolCall["args"])) {
+    return toolCall["args"];
+  }
+  return isPlainObject2(toolCall["arguments"]) ? toolCall["arguments"] : null;
+}
+function extractPreToolRequest(rawInput) {
+  const parsed = parseJsonObject(rawInput);
+  if (parsed === null) {
+    return null;
+  }
+  const toolCall = parsed["toolCall"];
+  if (!isPlainObject2(toolCall) || toolCall["name"] !== "run_command") {
+    return null;
+  }
+  const rawArgs = extractToolArgs(toolCall);
+  if (rawArgs === null) {
+    return null;
+  }
+  const commandLine = pickNonEmptyString(rawArgs, ["CommandLine", "command", "cmd"]);
+  if (commandLine === undefined) {
+    return null;
+  }
+  return { commandLine, cwd: extractCwd(parsed, rawArgs) };
+}
+async function evaluatePreToolUse(rawInput, env = process.env, platform = process.platform) {
+  try {
+    if (env["RTK_DISABLED"] === "1") {
+      return {};
+    }
+    const req = extractPreToolRequest(rawInput);
+    if (req === null) {
+      return {};
+    }
+    const dataDir = resolveDataDir(env);
+    const { config } = await loadConfig(dataDir);
+    if (!config.rewrite_enabled) {
+      return {};
+    }
+    const { resolved } = resolveRtkBinary(env, config, platform);
+    if (resolved === null) {
+      return {};
+    }
+    const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
+    if (caps === null) {
+      return {};
+    }
+    return await runPreToolRewrite({
+      rawPayload: stripBom(rawInput),
+      commandLine: req.commandLine,
+      cwd: req.cwd,
+      resolved,
+      caps,
+      config,
+      env,
+      platform
+    });
+  } catch {
+    return {};
+  }
+}
+function addHttpSchemeIfMissing(raw) {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
+}
+function parseLoopbackTarget(env) {
+  const baseUrl = env["ANTHROPIC_BASE_URL"]?.trim() ?? "";
+  const proxyBind = env["RTK_PROXY_BIND"]?.trim() ?? "";
+  const raw = baseUrl !== "" ? baseUrl : proxyBind !== "" ? addHttpSchemeIfMissing(proxyBind) : "";
+  if (raw === "") {
+    return null;
+  }
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" || url.port === "0") {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    return null;
+  }
+  const port = url.port !== "" ? url.port : "80";
+  const bindHost = host === "::1" ? "[::1]" : url.hostname;
+  return { origin: url.origin, bind: `${bindHost}:${port}` };
+}
+function hasRtkHeader(headers) {
+  for (const name of ["x-rtk-proxy", "x-service", "server", "x-powered-by"]) {
+    if ((headers.get(name) ?? "").toLowerCase().includes("rtk")) {
+      return true;
+    }
+  }
+  return false;
+}
+function isRtkProxyHealthResponse(res, body) {
+  if (!res.ok) {
+    return false;
+  }
+  const parsed = parseJsonObject(body);
+  if (parsed !== null) {
+    if (parsed["service"] === "rtk-proxy") {
+      return true;
+    }
+    if (typeof parsed["service"] === "string" && parsed["service"] !== "") {
+      return parsed["service"].toLowerCase().includes("rtk");
+    }
+    if (parsed["status"] === "ok") {
+      return hasRtkHeader(res.headers) || Object.values(parsed).some((v) => typeof v === "string" && v.toLowerCase().includes("rtk"));
+    }
+    return false;
+  }
+  return body.toLowerCase().includes("rtk");
+}
+async function probeProxyHealth(origin) {
+  try {
+    const res = await fetch(`${origin}/health`, {
+      signal: AbortSignal.timeout(PROXY_HEALTH_TIMEOUT_MS)
+    });
+    const body = await res.text();
+    return isRtkProxyHealthResponse(res, body) ? "healthy" : "foreign_listener";
+  } catch {
+    return "unreachable";
+  }
+}
+function sleep2(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+function spawnProxyProcess(bin, bind, env) {
+  let spawnErr = null;
+  let exitCode = null;
+  try {
+    const child = spawn(bin, ["llm-proxy", "start", "--bind", bind], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env
+    });
+    child.on("error", (err) => {
+      spawnErr = formatErrorMessage2(err);
+    });
+    child.on("exit", (code) => {
+      if (code !== null && code !== 0) {
+        exitCode = code;
+      }
+    });
+    child.unref();
+    return {
+      ok: true,
+      tracker: {
+        spawnError: () => spawnErr,
+        earlyExitCode: () => exitCode
+      }
+    };
+  } catch (err) {
+    return { ok: false, error: formatErrorMessage2(err) };
+  }
+}
+async function spawnAndPollProxy(bin, target, env) {
+  const started = spawnProxyProcess(bin, target.bind, env);
+  if (!started.ok) {
+    return { kind: "start_failed", url: target.origin, error: started.error };
+  }
+  const deadline = Date.now() + PROXY_START_WAIT_MS;
+  while (true) {
+    const spawnErr = started.tracker.spawnError();
+    if (spawnErr !== null) {
+      return { kind: "start_failed", url: target.origin, error: spawnErr };
+    }
+    const probe = await probeProxyHealth(target.origin);
+    if (probe === "healthy") {
+      return { kind: "started", url: target.origin };
+    }
+    if (probe === "foreign_listener") {
+      return { kind: "foreign_listener", url: target.origin };
+    }
+    const code = started.tracker.earlyExitCode();
+    if (code !== null) {
+      return {
+        kind: "start_failed",
+        url: target.origin,
+        error: `rtk llm-proxy start exited with code ${code}`
+      };
+    }
+    if (Date.now() >= deadline) {
+      return { kind: "starting", url: target.origin };
+    }
+    await sleep2(PROXY_POLL_INTERVAL_MS);
+  }
+}
+async function checkLoopbackProxy(env, resolved, caps, options) {
+  const target = parseLoopbackTarget(env);
+  if (target === null) {
+    return { kind: "unconfigured" };
+  }
+  const initial = await probeProxyHealth(target.origin);
+  if (initial === "healthy") {
+    return { kind: "healthy", url: target.origin };
+  }
+  if (initial === "foreign_listener") {
+    return { kind: "foreign_listener", url: target.origin };
+  }
+  if (options?.autoStart === false || resolved === null || caps?.hasLlmProxy !== true) {
+    return { kind: "start_failed", url: target.origin, error: "not reachable" };
+  }
+  return spawnAndPollProxy(resolved.bin, target, env);
+}
+
+// src/discover.ts
+var SURFACE_DIRS2 = ["antigravity-cli", "antigravity", "antigravity-ide"];
+var COMMAND_ARG_KEYS = ["CommandLine", "command", "cmd"];
+var MAX_WALK_DEPTH = 12;
+var MIN_CANDIDATE_CHECKS = 60;
+function isPlainObject3(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+async function isExistingFile(filePath) {
+  try {
+    const st = await stat3(filePath);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+async function readDirDirents(dirPath) {
+  try {
+    return await readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+async function collectSurfaceTranscripts(brainDir) {
+  const dirEntries = await readDirDirents(brainDir);
+  const candidates = [];
+  for (const entry of dirEntries) {
+    if (entry.isDirectory() || entry.isSymbolicLink()) {
+      candidates.push(path3.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl"));
+    }
+  }
+  const existingFlags = await Promise.all(candidates.map((candidate) => isExistingFile(candidate)));
+  return candidates.filter((_candidate, idx) => existingFlags[idx] === true);
+}
+async function findAntigravityTranscripts(env = process.env) {
+  const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir3();
+  const perSurface = await Promise.all(SURFACE_DIRS2.map((surface) => collectSurfaceTranscripts(path3.join(home, ".gemini", surface, "brain"))));
+  return perSurface.flat().sort(compareStrings);
+}
+function unwrapCommandLiteral(raw) {
+  if (!raw.startsWith('"') || !raw.endsWith('"') || raw.length < 2) {
+    return raw;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === "string" ? parsed : raw;
+  } catch {
+    return raw;
+  }
+}
+function extractCommandFromArgs(argsObj) {
+  for (const key of COMMAND_ARG_KEYS) {
+    const raw = argsObj[key];
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const unwrapped = unwrapCommandLiteral(raw);
+    if (unwrapped.trim() !== "") {
+      return unwrapped;
+    }
+  }
+  return null;
+}
+function extractToolCallCommand(obj) {
+  if (obj["name"] !== "run_command") {
+    return null;
+  }
+  const argsVal = obj["args"];
+  if (isPlainObject3(argsVal)) {
+    const fromArgs = extractCommandFromArgs(argsVal);
+    if (fromArgs !== null) {
+      return fromArgs;
+    }
+  }
+  const argumentsVal = obj["arguments"];
+  if (isPlainObject3(argumentsVal)) {
+    return extractCommandFromArgs(argumentsVal);
+  }
+  return null;
+}
+function walkJsonForRunCommands(node, depth, out) {
+  if (depth > MAX_WALK_DEPTH || node === null || typeof node !== "object") {
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      walkJsonForRunCommands(item, depth + 1, out);
+    }
+    return;
+  }
+  if (!isPlainObject3(node)) {
+    return;
+  }
+  const cmd = extractToolCallCommand(node);
+  if (cmd !== null) {
+    out.push(cmd);
+    return;
+  }
+  for (const value of Object.values(node)) {
+    walkJsonForRunCommands(value, depth + 1, out);
+  }
+}
+function extractRunCommandsFromJsonl(content) {
+  const cleaned = stripBom(content);
+  const out = [];
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(line);
+      walkJsonForRunCommands(parsed, 0, out);
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+function isAlreadyRtkCommand(command) {
+  const trimmed = command.trim();
+  return trimmed.startsWith("rtk ") || /^export\s+PATH=[^;]+;\s*rtk\s+/.test(trimmed);
+}
+async function readTranscriptText(filePath) {
+  try {
+    return await readFile2(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+async function collectTranscriptStats(transcriptPaths) {
+  let transcriptsScanned = 0;
+  let totalRunCommands = 0;
+  let alreadyRtkCount = 0;
+  let unrewrittenCount = 0;
+  const freqMap = new Map;
+  for (const transcriptPath of transcriptPaths) {
+    const content = await readTranscriptText(transcriptPath);
+    if (content === null) {
+      continue;
+    }
+    transcriptsScanned += 1;
+    for (const command of extractRunCommandsFromJsonl(content)) {
+      totalRunCommands += 1;
+      if (isAlreadyRtkCommand(command)) {
+        alreadyRtkCount += 1;
+      } else {
+        unrewrittenCount += 1;
+        freqMap.set(command, (freqMap.get(command) ?? 0) + 1);
+      }
+    }
+  }
+  return { transcriptsScanned, totalRunCommands, alreadyRtkCount, unrewrittenCount, freqMap };
+}
+function compareCandidatePairs(a, b) {
+  return a[1] !== b[1] ? b[1] - a[1] : compareStrings(a[0], b[0]);
+}
+function compareMissedEntries(a, b) {
+  return a.count !== b.count ? b.count - a.count : compareStrings(a.command, b.command);
+}
+async function probeCandidateRewrite(command, options) {
+  const rawPayload = JSON.stringify({
+    hookEventName: "PreToolUse",
+    toolCall: {
+      name: "run_command",
+      args: { CommandLine: command }
+    }
+  });
+  const res = await runPreToolRewrite({
+    rawPayload,
+    commandLine: command,
+    resolved: { ...options.resolved, onPath: true },
+    caps: options.caps,
+    config: options.config,
+    ...options.env !== undefined ? { env: options.env } : {}
+  });
+  return "overwrite" in res ? res.overwrite.CommandLine : null;
+}
+async function discoverMissedSavings(options) {
+  const stats = await collectTranscriptStats(options.transcriptPaths);
+  const safeLimit = Math.max(0, options.limit);
+  const maxChecks = Math.max(safeLimit * 3, MIN_CANDIDATE_CHECKS);
+  const candidates = [...stats.freqMap.entries()].sort(compareCandidatePairs).slice(0, maxChecks);
+  const rewritableEntries = [];
+  let rewritableCalls = 0;
+  for (const [command, count] of candidates) {
+    const rewritten = await probeCandidateRewrite(command, options);
+    if (rewritten === null) {
+      continue;
+    }
+    rewritableCalls += count;
+    rewritableEntries.push({ command, rewritten, count });
+  }
+  rewritableEntries.sort(compareMissedEntries);
+  return {
+    transcriptsScanned: stats.transcriptsScanned,
+    totalRunCommands: stats.totalRunCommands,
+    alreadyRtkCount: stats.alreadyRtkCount,
+    unrewrittenCount: stats.unrewrittenCount,
+    rewritableCalls,
+    entries: rewritableEntries.slice(0, safeLimit)
+  };
+}
+function formatDiscoverReport(report) {
+  const lines = [
+    `Transcripts scanned: ${report.transcriptsScanned}`,
+    `Total run_command calls: ${report.totalRunCommands}`,
+    `Already RTK: ${report.alreadyRtkCount}`,
+    `Unrewritten: ${report.unrewrittenCount}`,
+    `Rewritable missed calls: ${report.rewritableCalls}`
+  ];
+  if (report.entries.length === 0) {
+    lines.push("", "No rewritable missed commands found.");
+    return lines.join(`
+`);
+  }
+  const maxWidth = report.entries.reduce((max, entry) => Math.max(max, `${entry.count}x`.length), 0);
+  lines.push("", "Top missed opportunities:");
+  for (const entry of report.entries) {
+    const countLabel = `${entry.count}x`.padStart(maxWidth);
+    lines.push(`  ${countLabel}  ${entry.command} -> ${entry.rewritten}`);
+  }
+  return lines.join(`
+`);
+}
+
+// src/cli.ts
+var PLUGIN_VERSION = "0.1.0";
+var SUBCOMMAND_TIMEOUT_MS = 1e4;
+var DEFAULT_DISCOVER_LIMIT = 20;
+var USAGE_TEXT = [
+  "Usage: agy-rtk <command> [options]",
+  "",
+  "Commands:",
+  "  status [--json]                  Show plugin state, resolved rtk, and proxy health",
+  "  doctor [--json]                  Verify rtk availability, capabilities, and config health",
+  "  config get [key]                 Show plugin config or one key",
+  "  config set <key> <value>         Update a plugin config setting",
+  "  config reset [key]               Reset one key or all plugin settings to defaults",
+  "  gain [args...]                   Forward arguments to rtk gain",
+  "  check <command...>               Dry-run PreToolUse rewrite check for a command",
+  "  recall <args...>                 Forward arguments to rtk recall",
+  "  discover [options]               Scan Antigravity transcripts for missed rtk rewrites",
+  "    --limit <n>                    Maximum entries to display (default: 20)",
+  "    --transcript <path>            Explicit transcript JSONL file (repeatable)",
+  "    --json                         Emit machine-readable JSON"
+].join(`
+`) + `
+`;
+function isDoctorHealthy(resolved, caps, issues) {
+  return resolved !== null && caps !== null && caps.isRtkTokenKiller && (caps.hasAntigravityHook || caps.hasRewrite) && issues.length === 0;
+}
+function formatProxyLine(proxy) {
+  switch (proxy.kind) {
+    case "unconfigured":
+      return "unconfigured";
+    case "healthy":
+      return `healthy (${proxy.url})`;
+    case "started":
+      return `started (${proxy.url})`;
+    case "starting":
+      return `starting (${proxy.url})`;
+    case "foreign_listener":
+      return `foreign_listener (${proxy.url})`;
+    case "start_failed":
+      return `start_failed (${proxy.url}: ${proxy.error})`;
+  }
+}
+function formatCapabilitiesLine(caps) {
+  if (caps === null) {
+    return "none";
+  }
+  return `tokenKiller=${caps.isRtkTokenKiller}, ` + `antigravityHook=${caps.hasAntigravityHook}, ` + `rewrite=${caps.hasRewrite}, ` + `llmProxy=${caps.hasLlmProxy}`;
+}
+function formatStatusText(params) {
+  const lines = [
+    `${PLUGIN_NAME} ${PLUGIN_VERSION} (${params.healthy ? "healthy" : "unhealthy"})`,
+    `dataDir: ${params.dataDir}`,
+    "config:"
+  ];
+  for (const key of CONFIG_KEYS) {
+    lines.push(`  ${key}: ${JSON.stringify(params.config[key])}`);
+  }
+  if (params.issues.length === 0) {
+    lines.push("  issues: none");
+  } else {
+    lines.push("  issues:");
+    for (const issue of params.issues) {
+      lines.push(`    - ${issue}`);
+    }
+  }
+  lines.push("rtk:");
+  if (params.resolved === null) {
+    lines.push("  bin: not found");
+  } else {
+    lines.push(`  bin: ${params.resolved.bin} (source: ${params.resolved.source}, onPath: ${params.resolved.onPath})`);
+  }
+  lines.push(`  version: ${params.caps?.version ?? "unknown"}`);
+  lines.push(`  capabilities: ${formatCapabilitiesLine(params.caps)}`);
+  lines.push(`  rejectedOverride: ${params.rejectedOverride ?? "none"}`);
+  lines.push(`proxy: ${formatProxyLine(params.proxy)}`);
+  return `${lines.join(`
+`)}
+`;
+}
+async function runStatusOrDoctor(command, args, env, platform) {
+  let jsonOutput = false;
+  for (const arg of args) {
+    if (arg === "--json") {
+      jsonOutput = true;
+    } else {
+      return { exitCode: 1, stdout: "", stderr: `Unknown option for ${command}: ${arg}
+` };
+    }
+  }
+  const dataDir = resolveDataDir(env);
+  const { config, issues } = await loadConfig(dataDir);
+  const { resolved, rejectedOverride } = resolveRtkBinary(env, config, platform);
+  const caps = resolved !== null ? await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms) : null;
+  const proxy = await checkLoopbackProxy(env, resolved, caps, { autoStart: false });
+  const healthy = isDoctorHealthy(resolved, caps, issues);
+  const stdout = jsonOutput ? `${JSON.stringify({
+    plugin: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    healthy,
+    dataDir,
+    config,
+    issues,
+    rtk: { resolved, rejectedOverride, capabilities: caps },
+    proxy
+  }, null, 2)}
+` : formatStatusText({
+    healthy,
+    dataDir,
+    config,
+    issues,
+    resolved,
+    rejectedOverride,
+    caps,
+    proxy
+  });
+  const exitCode = command === "doctor" && !healthy ? 1 : 0;
+  return { exitCode, stdout, stderr: "" };
+}
+async function runConfigCommand(args, env) {
+  const sub = args[0];
+  if (sub !== "get" && sub !== "set" && sub !== "reset") {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `Usage: agy-rtk config <get [key] | set <key> <value> | reset [key]>
+`
+    };
+  }
+  const maxArgs = sub === "set" ? 3 : 2;
+  if (args.length > maxArgs) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `Unexpected argument for config ${sub}: ${args[maxArgs] ?? ""}
+`
+    };
+  }
+  const result = await executeConfigAction(resolveDataDir(env), sub, args[1], args[2]);
+  return result.ok ? { exitCode: 0, stdout: `${result.text}
+`, stderr: "" } : { exitCode: 1, stdout: "", stderr: `${result.text}
+` };
+}
+async function resolveUsableRtk(dataDir, env, config, platform) {
+  const { resolved, rejectedOverride } = resolveRtkBinary(env, config, platform);
+  if (resolved === null) {
+    const detail = rejectedOverride !== null ? ` (${rejectedOverride})` : "";
+    return { ok: false, message: `rtk binary not found${detail}` };
+  }
+  const caps = await ensureRtkCapabilities(dataDir, resolved.bin, config.hook_timeout_ms);
+  if (caps === null) {
+    return { ok: false, message: `failed to probe rtk binary at ${resolved.bin}` };
+  }
+  if (!caps.isRtkTokenKiller) {
+    return { ok: false, message: `${resolved.bin} is not Rust Token Killer (rtk gain --help failed)` };
+  }
+  return { ok: true, resolved, caps };
+}
+function formatExecStderr(subcommand, stderr, timedOut, spawnError) {
+  if (stderr !== "") {
+    return stderr;
+  }
+  if (timedOut) {
+    return `rtk ${subcommand} timed out
+`;
+  }
+  if (spawnError !== null) {
+    return `failed to run rtk ${subcommand}: ${spawnError}
+`;
+  }
+  return "";
+}
+async function forwardRtkSubcommand(subcommand, args, env, platform) {
+  if (subcommand === "recall" && args.length === 0) {
+    return { exitCode: 1, stdout: "", stderr: `Usage: agy-rtk recall <args...>
+` };
+  }
+  const dataDir = resolveDataDir(env);
+  const { config } = await loadConfig(dataDir);
+  const rtk = await resolveUsableRtk(dataDir, env, config, platform);
+  if (!rtk.ok) {
+    return { exitCode: 1, stdout: "", stderr: `${rtk.message}
+` };
+  }
+  const res = await execSubprocess(rtk.resolved.bin, [subcommand, ...args], {
+    timeoutMs: SUBCOMMAND_TIMEOUT_MS,
+    env
+  });
+  return {
+    exitCode: res.exitCode ?? 1,
+    stdout: res.stdout,
+    stderr: formatExecStderr(subcommand, res.stderr, res.timedOut, res.spawnError)
+  };
+}
+async function runCheckCommand(args, env, platform) {
+  const command = args.join(" ").trim();
+  if (command === "") {
+    return { exitCode: 1, stdout: "", stderr: `Usage: agy-rtk check <command...>
+` };
+  }
+  const rawPayload = JSON.stringify({
+    hookEventName: "PreToolUse",
+    toolCall: {
+      name: "run_command",
+      args: { CommandLine: command }
+    }
+  });
+  const res = await evaluatePreToolUse(rawPayload, env, platform);
+  if ("decision" in res && res.decision === "deny") {
+    return { exitCode: 0, stdout: `deny: ${res.reason}
+`, stderr: "" };
+  }
+  if ("overwrite" in res) {
+    return { exitCode: 0, stdout: `rewrite: ${command} -> ${res.overwrite.CommandLine}
+`, stderr: "" };
+  }
+  return { exitCode: 0, stdout: `passthrough: ${command}
+`, stderr: "" };
+}
+function readFlagValue(args, index, flag) {
+  const current = args[index] ?? "";
+  const prefix = `${flag}=`;
+  if (current.startsWith(prefix)) {
+    return { ok: true, value: current.slice(prefix.length), nextIndex: index + 1 };
+  }
+  const nextVal = args[index + 1];
+  if (nextVal === undefined) {
+    return { ok: false, error: `Missing value for ${flag}` };
+  }
+  return { ok: true, value: nextVal, nextIndex: index + 2 };
+}
+function parsePositiveInt(raw) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+function applyLimitFlag(args, index, state) {
+  const val = readFlagValue(args, index, "--limit");
+  if (!val.ok) {
+    return val;
+  }
+  const parsed = parsePositiveInt(val.value);
+  if (parsed === null) {
+    return { ok: false, error: `Invalid --limit value: ${val.value}` };
+  }
+  state.limit = parsed;
+  return { ok: true, nextIndex: val.nextIndex };
+}
+function applyTranscriptFlag(args, index, state) {
+  const val = readFlagValue(args, index, "--transcript");
+  if (!val.ok) {
+    return val;
+  }
+  if (val.value.trim() === "") {
+    return { ok: false, error: "Invalid --transcript value: path cannot be empty" };
+  }
+  state.transcripts.push(val.value);
+  return { ok: true, nextIndex: val.nextIndex };
+}
+function applyDiscoverArg(args, index, state) {
+  const arg = args[index] ?? "";
+  if (arg === "--json") {
+    state.json = true;
+    return { ok: true, nextIndex: index + 1 };
+  }
+  if (arg === "--limit" || arg.startsWith("--limit=")) {
+    return applyLimitFlag(args, index, state);
+  }
+  if (arg === "--transcript" || arg.startsWith("--transcript=")) {
+    return applyTranscriptFlag(args, index, state);
+  }
+  return { ok: false, error: `Unknown argument for discover: ${arg}` };
+}
+function parseDiscoverFlags(args) {
+  const state = {
+    limit: DEFAULT_DISCOVER_LIMIT,
+    transcripts: [],
+    json: false
+  };
+  let index = 0;
+  while (index < args.length) {
+    const step = applyDiscoverArg(args, index, state);
+    if (!step.ok) {
+      return step;
+    }
+    index = step.nextIndex;
+  }
+  return { ok: true, flags: state };
+}
+async function runDiscoverCommand(args, env, platform) {
+  const parsedFlags = parseDiscoverFlags(args);
+  if (!parsedFlags.ok) {
+    return { exitCode: 1, stdout: "", stderr: `${parsedFlags.error}
+` };
+  }
+  const dataDir = resolveDataDir(env);
+  const { config } = await loadConfig(dataDir);
+  const rtk = await resolveUsableRtk(dataDir, env, config, platform);
+  if (!rtk.ok) {
+    return { exitCode: 1, stdout: "", stderr: `${rtk.message}
+` };
+  }
+  const transcriptPaths = parsedFlags.flags.transcripts.length > 0 ? parsedFlags.flags.transcripts : await findAntigravityTranscripts(env);
+  const report = await discoverMissedSavings({
+    transcriptPaths,
+    resolved: rtk.resolved,
+    caps: rtk.caps,
+    config,
+    limit: parsedFlags.flags.limit,
+    env
+  });
+  const stdout = parsedFlags.flags.json ? `${JSON.stringify(report, null, 2)}
+` : `${formatDiscoverReport(report)}
+`;
+  return { exitCode: 0, stdout, stderr: "" };
+}
+var COMMAND_HANDLERS = new Map([
+  ["status", (args, env, platform) => runStatusOrDoctor("status", args, env, platform)],
+  ["doctor", (args, env, platform) => runStatusOrDoctor("doctor", args, env, platform)],
+  ["config", (args, env) => runConfigCommand(args, env)],
+  ["gain", (args, env, platform) => forwardRtkSubcommand("gain", args, env, platform)],
+  ["recall", (args, env, platform) => forwardRtkSubcommand("recall", args, env, platform)],
+  ["check", (args, env, platform) => runCheckCommand(args, env, platform)],
+  ["discover", (args, env, platform) => runDiscoverCommand(args, env, platform)]
+]);
+async function runCli(argv, env = process.env, platform = process.platform) {
+  const command = argv[0];
+  if (command === undefined || command === "-h" || command === "--help") {
+    return { exitCode: 0, stdout: USAGE_TEXT, stderr: "" };
+  }
+  const handler = COMMAND_HANDLERS.get(command);
+  if (handler === undefined) {
+    return { exitCode: 1, stdout: "", stderr: `Unknown command: ${command}
+
+${USAGE_TEXT}` };
+  }
+  return handler(argv.slice(1), env, platform);
+}
+function isMainModule() {
+  const entry = process.argv[1];
+  if (entry === undefined || entry === "") {
+    return false;
+  }
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path4.resolve(entry));
+  } catch {
+    return false;
+  }
+}
+async function main() {
+  try {
+    const res = await runCli(process.argv.slice(2), process.env, process.platform);
+    if (res.stdout !== "") {
+      process.stdout.write(res.stdout, "utf8");
+    }
+    if (res.stderr !== "") {
+      process.stderr.write(res.stderr, "utf8");
+    }
+    process.exitCode = res.exitCode;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`agy-rtk error: ${msg}
+`, "utf8");
+    process.exitCode = 1;
+  }
+}
+if (isMainModule()) {
+  main();
+}
+export {
+  runCli
+};
