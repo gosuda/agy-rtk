@@ -153,7 +153,7 @@ export async function handlePreToolUse(
       return {};
     }
     return await runPreToolRewrite({
-      rawPayload: rawInput,
+      rawPayload: stripBom(rawInput),
       commandLine: req.commandLine,
       cwd: req.cwd,
       resolved,

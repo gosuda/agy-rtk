@@ -125,6 +125,7 @@ afterEach(async () => {
 });
 
 type RewriteMode = 'allow0' | 'ask3' | 'deny2_msg' | 'deny2_empty' | 'defer1';
+type MockHangProbe = 'version' | 'gain' | 'antigravity-help' | 'rewrite-help' | 'llm-proxy-help';
 
 type MockRtkMode = {
   readonly version?: string | undefined;
@@ -137,6 +138,8 @@ type MockRtkMode = {
   readonly probeLogPath?: string | undefined;
   readonly proxyPidFile?: string | undefined;
   readonly proxyStartMode?: 'ok' | 'hang' | 'fail' | undefined;
+  readonly hangProbe?: MockHangProbe | undefined;
+  readonly unlinkOnProbe?: 'version' | 'gain' | undefined;
 };
 
 async function writeMockRtk(dir: string, mode: MockRtkMode = {}, fileName = 'rtk'): Promise<string> {
@@ -153,35 +156,48 @@ async function writeMockRtk(dir: string, mode: MockRtkMode = {}, fileName = 'rtk
     probeLogPath: mode.probeLogPath ?? '',
     proxyPidFile: mode.proxyPidFile ?? '',
     proxyStartMode: mode.proxyStartMode ?? 'ok',
+    hangProbe: mode.hangProbe ?? '',
+    unlinkOnProbe: mode.unlinkOnProbe ?? '',
+    selfPath: binPath,
   });
-  const script = `#!/home/alpha/.bun/bin/bun
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+  const script = `#!${process.execPath}
+import { appendFileSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 const cfg = ${cfgJson};
 const args = process.argv.slice(2);
+async function hangForever() {
+  setTimeout(() => process.exit(0), 10_000);
+  await new Promise(() => {});
+}
 if (cfg.probeLogPath) {
   appendFileSync(cfg.probeLogPath, JSON.stringify(args) + '\\n');
 }
 if (args[0] === '--version') {
+  if (cfg.hangProbe === 'version') await hangForever();
+  if (cfg.unlinkOnProbe === 'version') unlinkSync(cfg.selfPath);
   console.log(cfg.version);
   process.exit(0);
 }
 if (args[0] === 'gain' && args[1] === '--help') {
+  if (cfg.hangProbe === 'gain') await hangForever();
+  if (cfg.unlinkOnProbe === 'gain') unlinkSync(cfg.selfPath);
   process.exit(cfg.isTokenKiller ? 0 : 1);
 }
 if (args[0] === 'hook' && args[1] === 'antigravity' && args[2] === '--help') {
+  if (cfg.hangProbe === 'antigravity-help') await hangForever();
   process.exit(cfg.hasAntigravity ? 0 : 1);
 }
 if (args[0] === 'rewrite' && args[1] === '--help') {
+  if (cfg.hangProbe === 'rewrite-help') await hangForever();
   process.exit(cfg.hasRewrite ? 0 : 1);
 }
 if (args[0] === 'llm-proxy' && args[1] === '--help') {
+  if (cfg.hangProbe === 'llm-proxy-help') await hangForever();
   process.exit(cfg.hasLlmProxy ? 0 : 1);
 }
 if (args[0] === 'hook' && args[1] === 'antigravity') {
   if (cfg.antigravityDecision === 'hang') {
-    setTimeout(() => process.exit(0), 10_000);
-    await new Promise(() => {});
+    await hangForever();
   }
   if (cfg.antigravityDecision === 'nonzero') process.exit(1);
   if (cfg.antigravityDecision === 'corrupt') {
@@ -196,7 +212,7 @@ if (args[0] === 'hook' && args[1] === 'antigravity') {
     console.log(JSON.stringify({ decision: 'deny' }));
     process.exit(0);
   }
-  const raw = readFileSync(0, 'utf8').replace(/^\\uFEFF+/, '').trim();
+  const raw = readFileSync(0, 'utf8');
   let cmd = '';
   try {
     const parsed = JSON.parse(raw);
@@ -583,6 +599,56 @@ describe('capability probing and stat cache', () => {
     expect(caps?.hasLlmProxy).toBe(false);
 
     expect(await ensureRtkCapabilities(path.join(dir, 'data'), path.join(dir, 'missing'), 2500)).toBeNull();
+  });
+
+  test('returns null without writing bin-cache.json when any sub-probe times out', async () => {
+    const dir = await makeTempDir();
+    const cases: ReadonlyArray<{ readonly hangProbe: MockHangProbe; readonly expectedArgv: string }> = [
+      { hangProbe: 'gain', expectedArgv: '["gain","--help"]' },
+      { hangProbe: 'antigravity-help', expectedArgv: '["hook","antigravity","--help"]' },
+      { hangProbe: 'rewrite-help', expectedArgv: '["rewrite","--help"]' },
+      { hangProbe: 'llm-proxy-help', expectedArgv: '["llm-proxy","--help"]' },
+    ];
+    for (const entry of cases) {
+      const dataDir = path.join(dir, `data-${entry.hangProbe}`);
+      const probeLog = path.join(dir, `probes-${entry.hangProbe}.log`);
+      const bin = await writeMockRtk(path.join(dir, `bin-${entry.hangProbe}`), {
+        hangProbe: entry.hangProbe,
+        hasAntigravity: true,
+        hasRewrite: true,
+        hasLlmProxy: true,
+        probeLogPath: probeLog,
+      });
+      const caps = await ensureRtkCapabilities(dataDir, bin, 350);
+      expect(caps).toBeNull();
+      expect(existsSync(path.join(dataDir, 'bin-cache.json'))).toBe(false);
+      const logged = (await readFile(probeLog, 'utf8')).trim().split('\n');
+      expect(logged).toContain('["--version"]');
+      expect(logged).toContain(entry.expectedArgv);
+    }
+  });
+
+  test('returns null without writing bin-cache.json when a sub-probe fails to spawn', async () => {
+    const dir = await makeTempDir();
+    for (const unlinkOnProbe of ['version', 'gain'] as const) {
+      const dataDir = path.join(dir, `data-spawn-${unlinkOnProbe}`);
+      const probeLog = path.join(dir, `probes-spawn-${unlinkOnProbe}.log`);
+      const bin = await writeMockRtk(path.join(dir, `bin-spawn-${unlinkOnProbe}`), {
+        unlinkOnProbe,
+        hasAntigravity: true,
+        hasRewrite: true,
+        hasLlmProxy: true,
+        probeLogPath: probeLog,
+      });
+      const caps = await ensureRtkCapabilities(dataDir, bin, 2500);
+      expect(caps).toBeNull();
+      expect(existsSync(path.join(dataDir, 'bin-cache.json'))).toBe(false);
+      const logged = (await readFile(probeLog, 'utf8')).trim().split('\n');
+      expect(logged).toContain('["--version"]');
+      if (unlinkOnProbe === 'gain') {
+        expect(logged).toContain('["gain","--help"]');
+      }
+    }
   });
 });
 

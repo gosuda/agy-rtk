@@ -393,19 +393,28 @@ export function execSubprocess(
   });
 }
 
-async function probeTokenKillerFlags(
-  bin: string,
-  timeoutMs: number,
-): Promise<{
+type TokenKillerFlags = {
   readonly hasAntigravityHook: boolean;
   readonly hasRewrite: boolean;
   readonly hasLlmProxy: boolean;
-}> {
+};
+
+function isProbeTransientFailure(res: ExecSubprocessResult): boolean {
+  return res.timedOut || res.spawnError !== null;
+}
+
+async function probeTokenKillerFlags(
+  bin: string,
+  timeoutMs: number,
+): Promise<TokenKillerFlags | null> {
   const [agyRes, rewriteRes, proxyRes] = await Promise.all([
     execSubprocess(bin, ['hook', 'antigravity', '--help'], { timeoutMs }),
     execSubprocess(bin, ['rewrite', '--help'], { timeoutMs }),
     execSubprocess(bin, ['llm-proxy', '--help'], { timeoutMs }),
   ]);
+  if ([agyRes, rewriteRes, proxyRes].some(isProbeTransientFailure)) {
+    return null;
+  }
   return {
     hasAntigravityHook: agyRes.exitCode === 0,
     hasRewrite: rewriteRes.exitCode === 0,
@@ -438,16 +447,22 @@ export async function ensureRtkCapabilities(
 
   const probeTimeout = Math.min(timeoutMs, PROBE_TIMEOUT_CAP_MS);
   const verRes = await execSubprocess(bin, ['--version'], { timeoutMs: probeTimeout });
-  if (verRes.spawnError !== null || verRes.timedOut) {
+  if (isProbeTransientFailure(verRes)) {
     return null;
   }
   const version = verRes.stdout.trim().replace(/^rtk\s+/i, '') || 'unknown';
 
   const gainRes = await execSubprocess(bin, ['gain', '--help'], { timeoutMs: probeTimeout });
+  if (isProbeTransientFailure(gainRes)) {
+    return null;
+  }
   const isRtkTokenKiller = gainRes.exitCode === 0;
   const flags = isRtkTokenKiller
     ? await probeTokenKillerFlags(bin, probeTimeout)
     : { hasAntigravityHook: false, hasRewrite: false, hasLlmProxy: false };
+  if (flags === null) {
+    return null;
+  }
 
   const caps: RtkBinCapabilities = {
     bin,
