@@ -1,3 +1,4 @@
+import { constants } from 'node:fs';
 import { open, readdir, stat, type Dirent } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { AgyRtkConfig, RtkBinCapabilities } from './config';
@@ -220,9 +221,12 @@ async function readBoundedFileHandle(
   return null;
 }
 
+const TRANSCRIPT_OPEN_FLAGS =
+  constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+
 async function readTranscriptText(filePath: string): Promise<string | null> {
   try {
-    const handle = await open(filePath, 'r');
+    const handle = await open(filePath, TRANSCRIPT_OPEN_FLAGS);
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size > MAX_TRANSCRIPT_BYTES) {

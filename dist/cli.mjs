@@ -700,6 +700,7 @@ async function writeBinCache(dataDir, caps) {
 }
 
 // src/discover.ts
+import { constants as constants2 } from "node:fs";
 import { open as open2, readdir, stat as stat2 } from "node:fs/promises";
 import * as path5 from "node:path";
 
@@ -1528,9 +1529,10 @@ async function readBoundedFileHandle(handle, expectedSize) {
   }
   return null;
 }
+var TRANSCRIPT_OPEN_FLAGS = constants2.O_RDONLY | (constants2.O_NONBLOCK ?? 0) | (constants2.O_NOCTTY ?? 0);
 async function readTranscriptText(filePath) {
   try {
-    const handle = await open2(filePath, "r");
+    const handle = await open2(filePath, TRANSCRIPT_OPEN_FLAGS);
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size > MAX_TRANSCRIPT_BYTES) {

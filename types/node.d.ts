@@ -118,6 +118,9 @@ declare module "node:fs" {
     readonly R_OK: number;
     readonly W_OK: number;
     readonly X_OK: number;
+    readonly O_RDONLY: number;
+    readonly O_NONBLOCK?: number | undefined;
+    readonly O_NOCTTY?: number | undefined;
   };
 
   export function existsSync(path: string): boolean;

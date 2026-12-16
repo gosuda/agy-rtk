@@ -459,6 +459,24 @@ describe('transcript discovery scanner', () => {
     expect(boundedReport.transcriptsScanned).toBe(0);
     expect(boundedReport.skippedTranscripts).toBe(2);
     expect(boundedReport.totalRunCommands).toBe(0);
+
+    if (process.platform !== 'win32') {
+      const fifoPath = path.join(dir, 'transcript.fifo');
+      const mkfifoRes = await execSubprocess('mkfifo', [fifoPath], { timeoutMs: 2000 });
+      expect(mkfifoRes.exitCode).toBe(0);
+      const fifoReport = await discoverMissedSavings({
+        transcriptPaths: [fifoPath, tA],
+        resolved,
+        caps,
+        config: DEFAULT_CONFIG,
+        limit: 5,
+        env: makeEnv(dir, dir),
+      });
+      expect(fifoReport.skippedTranscripts).toBe(1);
+      expect(fifoReport.transcriptsScanned).toBe(1);
+      expect(fifoReport.totalRunCommands).toBe(4);
+      expect(fifoReport.rewritableCalls).toBe(2);
+    }
   });
 });
 
@@ -830,6 +848,21 @@ describe('companion CLI e2e via node cli.mjs', () => {
     const textRes = await runCliProcess(['discover', '--transcript', fixture], env);
     expect(textRes.exitCode).toBe(0);
     expect(textRes.stdout).toContain('2x  git status -> rtk git status');
+
+    if (process.platform !== 'win32') {
+      const cliFifo = path.join(home, 'cli-transcript.fifo');
+      const mkRes = await execSubprocess('mkfifo', [cliFifo], { timeoutMs: 2000 });
+      expect(mkRes.exitCode).toBe(0);
+      const fifoCliRes = await runCliProcess(
+        ['discover', '--transcript', cliFifo, '--transcript', fixture, '--json'],
+        env,
+      );
+      expect(fifoCliRes.exitCode).toBe(0);
+      const fifoParsed = parseJsonRecord(fifoCliRes.stdout);
+      expect(fifoParsed['skippedTranscripts']).toBe(1);
+      expect(fifoParsed['transcriptsScanned']).toBe(1);
+      expect(fifoParsed['rewritableCalls']).toBe(3);
+    }
 
     const badLimit = await runCliProcess(['discover', '--limit', '0'], env);
     expect(badLimit.exitCode).toBe(1);
