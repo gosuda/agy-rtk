@@ -441,10 +441,8 @@ describe('resolveDataDir precedence', () => {
     const agyDir = path.join(home, '.gemini', 'antigravity', 'plugin_data', PLUGIN_NAME);
     const ideDir = path.join(home, '.gemini', 'antigravity-ide', 'plugin_data', PLUGIN_NAME);
 
-    // Default when no config.json exists, also testing USERPROFILE fallback when HOME is blank
     expect(resolveDataDir({ HOME: '  ', USERPROFILE: home })).toBe(cliDir);
 
-    // Non-regular directory named config.json must be ignored
     await mkdir(path.join(ideDir, 'config.json'), { recursive: true });
     expect(resolveDataDir({ HOME: home })).toBe(cliDir);
 

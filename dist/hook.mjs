@@ -257,7 +257,9 @@ async function readBinCache(dataDir, bin, statInfo) {
 async function writeBinCache(dataDir, caps) {
   try {
     await atomicWriteJson(path.join(dataDir, "bin-cache.json"), caps);
-  } catch {}
+  } catch {
+    return;
+  }
 }
 
 // src/rtk.ts

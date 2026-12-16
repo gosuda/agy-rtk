@@ -104,7 +104,7 @@ afterEach(async () => {
       try {
         process.kill(pid, 'SIGKILL');
       } catch {
-        // Process already exited.
+        continue;
       }
     }
   }
@@ -450,7 +450,6 @@ describe('GUI-safe rtk binary resolution', () => {
       cfgWithBin,
       'linux',
     );
-    // PATH dir has rtk too, so PATH wins; test RTK_BIN off-PATH and on-PATH when PATH lacks rtk:
     expect(winEnv.resolved).toEqual({ bin: envBin, source: 'PATH', onPath: true });
 
     const offPathEnv = resolveRtkBinary(
@@ -684,7 +683,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
     expect(linesAfterCall2.length).toBe(linesAfterCall1.length + 1);
     expect(linesAfterCall2[linesAfterCall2.length - 1]).toBe('["hook","antigravity"]');
 
-    // Off-PATH with space and single quote in directory, executed via real /bin/sh -c:
     const offPathDir = path.join(dir, "off path 'dir");
     const offPathBin = await writeMockRtk(offPathDir);
     const offDataDir = path.join(dir, 'data-off');
@@ -708,7 +706,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
     expect(shellExec.exitCode).toBe(0);
     expect(shellExec.stdout.trim()).toBe('mock-rtk-ran:git status');
 
-    // Off-PATH with off_path_shim: false must defer {}:
     await executeConfigAction(offDataDir, 'set', 'off_path_shim', 'false');
     const unshimmedCall = await runHookProcess(['PreToolUse'], payload, offEnv);
     expect(unshimmedCall.exitCode).toBe(0);
@@ -784,7 +781,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
       expect(parseSingleLineJson(res.stdout)).toEqual(expected);
     }
 
-    // Fallback path defers pre-prefixed rtk commands:
     const fbBinDir = path.join(dir, 'fb-prefix');
     await writeMockRtk(fbBinDir, { hasAntigravity: false, hasRewrite: true, rewriteMode: 'allow0' });
     const prefixedRes = await runHookProcess(
@@ -812,7 +808,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
       overwrite: { CommandLine: 'rtk git status' },
     });
 
-    // Dispatch via relative ./hook.mjs path and hookEventName fallback (no argv[2]):
     const relRes = await execSubprocess(
       nodeExecutable,
       [`./${path.basename(hookBundlePath)}`],
@@ -867,7 +862,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
       ),
     ).toEqual({});
 
-    // Invalid Cwd in payload must fall back to valid cwd instead of throwing ENOENT:
     const badCwdRes = await runHookProcess(
       ['PreToolUse'],
       preToolPayload('git status', 'run_command', path.join(dir, 'no-such-dir')),
@@ -888,7 +882,6 @@ describe('e2e node hook.mjs PreToolUse', () => {
     expect(hungRes.exitCode).toBe(0);
     expect(parseSingleLineJson(hungRes.stdout)).toEqual({});
 
-    // Direct runPreToolRewrite check on non-capable caps:
     const noCapRes = await runPreToolRewrite({
       rawPayload: preToolPayload('git status'),
       commandLine: 'git status',
@@ -997,7 +990,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
       expect(steps[0]?.systemMessage.metadata).toBeUndefined();
     }
 
-    // Disabled awareness or RTK_DISABLED=1 emits {} when healthy:
     const disAwareData = path.join(dir, 'data-no-aware');
     await executeConfigAction(disAwareData, 'set', 'session_awareness', 'false');
     const disAwareOut = await runHookProcess(['SessionStart'], '{}', makeEnv(home, disAwareData, { PATH: binDir }));
@@ -1015,7 +1007,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
     const dir = await makeTempDir();
     const home = path.join(dir, 'home');
 
-    // Missing rtk (simulated win32 so Linux system /home/linuxbrew/.linuxbrew/bin/rtk does not interfere):
     const missingRes = await handleSessionStart('{}', makeEnv(home, path.join(dir, 'd-missing'), { PATH: '' }), 'win32');
     expect('injectSteps' in missingRes).toBe(true);
     if ('injectSteps' in missingRes) {
@@ -1026,7 +1017,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
       }
     }
 
-    // Wrong-package rtk via real node subprocess:
     const wrongDir = path.join(dir, 'wrong-bin');
     await writeMockRtk(wrongDir, { isTokenKiller: false });
     const wrongOut = await runHookProcess(
@@ -1041,7 +1031,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
     expect(wrongSteps[0]?.systemMessage.systemMessage).toBe('');
     expect(wrongSteps[0]?.systemMessage.metadata?.user_markdown).toContain('Token Killer');
 
-    // Incapable rtk (neither hook antigravity nor rewrite):
     const noCapDir = path.join(dir, 'nocap-bin');
     await writeMockRtk(noCapDir, { isTokenKiller: true, hasAntigravity: false, hasRewrite: false });
     const noCapOut = await runHookProcess(
@@ -1054,7 +1043,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
     expect(noCapSteps[0]?.systemMessage.systemMessage).toBe('');
     expect(noCapSteps[0]?.systemMessage.metadata?.user_markdown.length).toBeGreaterThan(0);
 
-    // Off-PATH with off_path_shim=false:
     const offDir = path.join(dir, 'off-bin');
     const offBin = await writeMockRtk(offDir);
     const offDataDir = path.join(dir, 'd-off');
@@ -1139,7 +1127,6 @@ describe('awarenessMessage, SessionStart, and loopback rtk-proxy health', () => 
     expect(userSteps).toHaveLength(1);
     expect(userSteps[0]?.systemMessage.metadata?.user_markdown).toContain(foreignSrv.url);
 
-    // Auto-start when unreachable loopback port has mock rtk with hasLlmProxy=true:
     const freePort = await reserveUnusedLoopbackPort();
     const startUrl = `http://127.0.0.1:${freePort}`;
     expect(

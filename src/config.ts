@@ -576,6 +576,6 @@ export async function writeBinCache(dataDir: string, caps: RtkBinCapabilities): 
   try {
     await atomicWriteJson(path.join(dataDir, 'bin-cache.json'), caps);
   } catch {
-    // Best-effort cache write: hooks remain fail-open on read-only storage.
+    return;
   }
 }
