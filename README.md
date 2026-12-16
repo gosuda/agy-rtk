@@ -14,7 +14,6 @@
 ```bash
 agy plugin install https://github.com/gosuda/rtk-agy
 ```
-```
 
 ## Development
 
