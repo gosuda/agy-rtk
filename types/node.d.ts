@@ -12,21 +12,23 @@ declare namespace NodeJS {
 
   interface ReadableStream {
     readonly isTTY?: boolean | undefined;
-    setEncoding?(encoding: string): this;
     on(event: "data", listener: (chunk: Buffer | string) => void): this;
     on(event: "end", listener: () => void): this;
     on(event: "error", listener: (err: Error) => void): this;
     on(event: string, listener: (...args: readonly unknown[]) => void): this;
-    read?(): string | Buffer | null;
-    destroy?(): this;
-    [Symbol.asyncIterator](): AsyncIterableIterator<string | Buffer>;
+    removeListener(event: "data", listener: (chunk: Buffer | string) => void): this;
+    removeListener(event: "end", listener: () => void): this;
+    removeListener(event: "error", listener: (err: Error) => void): this;
+    removeListener(event: string, listener: (...args: readonly unknown[]) => void): this;
+    pause(): this;
+    destroy(): this;
   }
 
   interface WritableStream {
     readonly isTTY?: boolean | undefined;
     write(chunk: string | Uint8Array, encoding?: string, cb?: () => void): boolean;
-    end?(cb?: () => void): void;
-    on?(event: "error", listener: (err: Error) => void): this;
+    end(cb?: () => void): void;
+    on(event: "error", listener: (err: Error) => void): this;
   }
 
   interface Process {
@@ -39,6 +41,7 @@ declare namespace NodeJS {
     cwd(): string;
     exit(code?: number): never;
     kill(pid: number, signal?: string | number): boolean;
+    getuid?(): number;
     readonly stdin: ReadableStream;
     readonly stdout: WritableStream;
     readonly stderr: WritableStream;
@@ -47,20 +50,15 @@ declare namespace NodeJS {
 
 interface ImportMeta {
   readonly url: string;
-  readonly dirname?: string | undefined;
 }
 
 declare const process: NodeJS.Process;
 
-interface Console {
-  log(...args: readonly unknown[]): void;
-  warn(...args: readonly unknown[]): void;
-  error(...args: readonly unknown[]): void;
-  info(...args: readonly unknown[]): void;
-  debug(...args: readonly unknown[]): void;
+interface Performance {
+  now(): number;
 }
 
-declare const console: Console;
+declare const performance: Performance;
 
 declare function setTimeout(callback: () => void, ms?: number): NodeJS.Timeout;
 declare function clearTimeout(id: NodeJS.Timeout | undefined): void;
@@ -187,13 +185,17 @@ declare module "node:fs/promises" {
 
   export interface FileHandle {
     readonly fd: number;
-    readFile(options?: { encoding?: string | undefined } | string): Promise<string | Buffer>;
+    read(
+      buffer: Uint8Array,
+      offset: number,
+      length: number,
+      position: number | null,
+    ): Promise<{ readonly bytesRead: number; readonly buffer: Uint8Array }>;
     writeFile(
       data: string | Uint8Array,
       options?: { encoding?: string | undefined } | string,
     ): Promise<void>;
     stat(): Promise<Stats>;
-    sync(): Promise<void>;
     close(): Promise<void>;
   }
 
@@ -350,11 +352,62 @@ declare module "node:child_process" {
   ): ChildProcess;
 }
 
+declare module "node:net" {
+  export interface AddressInfo {
+    readonly address: string;
+    readonly family: string;
+    readonly port: number;
+  }
+
+  export interface Socket {
+    on(event: "connect", listener: () => void): this;
+    on(event: "error", listener: (err: Error) => void): this;
+    on(event: "close", listener: (hadError: boolean) => void): this;
+    on(event: "data", listener: (chunk: Buffer) => void): this;
+    write(data: string | Uint8Array): boolean;
+    end(): this;
+    destroy(): this;
+  }
+
+  export interface Server {
+    listen(port?: number, host?: string, listeningListener?: () => void): this;
+    close(callback?: (err?: Error) => void): this;
+    address(): AddressInfo | string | null;
+  }
+
+  export function createConnection(options: {
+    readonly host: string;
+    readonly port: number;
+  }): Socket;
+
+  export function createServer(connectionListener?: (socket: Socket) => void): Server;
+}
+
 declare module "node:http" {
+  import type { Socket } from "node:net";
+
   export interface IncomingMessage extends NodeJS.ReadableStream {
     readonly method?: string | undefined;
     readonly url?: string | undefined;
+    readonly statusCode?: number | undefined;
     readonly headers: Record<string, string | string[] | undefined>;
+  }
+
+  export interface ClientRequest {
+    on(event: "response", listener: (res: IncomingMessage) => void): this;
+    on(event: "socket", listener: (socket: Socket) => void): this;
+    on(event: "error", listener: (err: Error) => void): this;
+    end(): this;
+    destroy(error?: Error): this;
+  }
+
+  export interface RequestOptions {
+    readonly host?: string | undefined;
+    readonly port?: number | undefined;
+    readonly path?: string | undefined;
+    readonly method?: string | undefined;
+    readonly agent?: boolean | undefined;
+    readonly headers?: Record<string, string> | undefined;
   }
 
   export interface ServerResponse extends NodeJS.WritableStream {
@@ -385,4 +438,9 @@ declare module "node:http" {
   export function createServer(
     requestListener?: (req: IncomingMessage, res: ServerResponse) => void,
   ): Server;
+
+  export function request(
+    options: RequestOptions,
+    callback?: (res: IncomingMessage) => void,
+  ): ClientRequest;
 }

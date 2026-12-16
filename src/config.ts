@@ -1,10 +1,19 @@
-import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
-
-export const PLUGIN_NAME = 'agy-rtk';
+import {
+  atomicWriteJson,
+  formatErrorMessage,
+  getErrorCode,
+  isNulFreeAbsolutePath,
+  isPlainObject,
+  isValidRtkBasename,
+  PLUGIN_NAME,
+  resolveHomeDir,
+  resolveValidatedEnvDir,
+  SURFACE_DIRS,
+  withFileLock,
+} from './shared';
 
 export type AwarenessLevel = 'default' | 'high' | 'full';
 
@@ -70,49 +79,12 @@ const BOOLEAN_KEY_SET: ReadonlySet<ConfigKey> = new Set<ConfigKey>([
   'rewrite_enabled', 'session_health', 'session_awareness', 'off_path_shim',
 ]);
 
-const SURFACE_DIRS = ['antigravity-cli', 'antigravity', 'antigravity-ide'] as const;
-
-const LOCK_STALE_MS = 10_000;
-const LOCK_TIMEOUT_MS = 2_000;
-const LOCK_BACKOFF_MIN_MS = 15;
-const LOCK_BACKOFF_MAX_MS = 35;
 const MIN_HOOK_TIMEOUT_MS = 200;
 const MAX_HOOK_TIMEOUT_MS = 9000;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function getErrorCode(err: unknown): string | undefined {
-  if (typeof err !== 'object' || err === null || !('code' in err)) {
-    return undefined;
-  }
-  return typeof err.code === 'string' ? err.code : undefined;
-}
-
-function formatErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-async function unlinkIgnoringMissing(filePath: string): Promise<void> {
-  try {
-    await unlink(filePath);
-  } catch (err) {
-    if (getErrorCode(err) !== 'ENOENT') {
-      throw err;
-    }
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
+const BIN_CACHE_VERSION = 2;
+const MAX_BIN_CACHE_ENTRIES = 8;
+const RTK_BIN_ERROR =
+  'invalid value for rtk_bin: expected empty string or absolute path to an executable named rtk';
 
 export function isConfigKey(key: string): key is ConfigKey {
   return CONFIG_KEY_SET.has(key);
@@ -126,18 +98,31 @@ function isAwarenessLevel(value: unknown): value is AwarenessLevel {
   return value === 'default' || value === 'high' || value === 'full';
 }
 
-function isValidRtkBin(value: unknown): value is string {
-  if (typeof value !== 'string' || value.includes('\0')) {
+function isValidRtkBin(value: unknown, platform: string = process.platform): value is string {
+  if (typeof value !== 'string' || value !== value.trim()) {
     return false;
   }
-  return value === '' || (value.trim().length > 0 && path.isAbsolute(value));
+  if (value === '') {
+    return true;
+  }
+  return isNulFreeAbsolutePath(value, platform) && isValidRtkBasename(value, platform);
 }
 
 function isValidHookTimeout(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_HOOK_TIMEOUT_MS && value <= MAX_HOOK_TIMEOUT_MS;
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_HOOK_TIMEOUT_MS &&
+    value <= MAX_HOOK_TIMEOUT_MS
+  );
 }
 
-function assignConfigValue(target: MutableConfig, key: ConfigKey, value: unknown): string | undefined {
+function assignConfigValue(
+  target: MutableConfig,
+  key: ConfigKey,
+  value: unknown,
+  platform: string = process.platform,
+): string | undefined {
   if (isBooleanConfigKey(key)) {
     if (typeof value !== 'boolean') {
       return `invalid value for ${key}: expected boolean`;
@@ -147,14 +132,14 @@ function assignConfigValue(target: MutableConfig, key: ConfigKey, value: unknown
   }
   if (key === 'awareness_level') {
     if (!isAwarenessLevel(value)) {
-      return `invalid value for awareness_level: expected default, high, or full`;
+      return 'invalid value for awareness_level: expected default, high, or full';
     }
     target.awareness_level = value;
     return undefined;
   }
   if (key === 'rtk_bin') {
-    if (!isValidRtkBin(value)) {
-      return `invalid value for rtk_bin: expected empty string or absolute path`;
+    if (!isValidRtkBin(value, platform)) {
+      return RTK_BIN_ERROR;
     }
     target.rtk_bin = value;
     return undefined;
@@ -166,7 +151,7 @@ function assignConfigValue(target: MutableConfig, key: ConfigKey, value: unknown
   return undefined;
 }
 
-export function parseConfig(raw: unknown): ConfigParseResult {
+export function parseConfig(raw: unknown, platform: string = process.platform): ConfigParseResult {
   if (raw === undefined) {
     return { config: { ...DEFAULT_CONFIG }, issues: [] };
   }
@@ -180,21 +165,12 @@ export function parseConfig(raw: unknown): ConfigParseResult {
       issues.push(`unknown config key: ${key}`);
       continue;
     }
-    const issue = assignConfigValue(config, key, value);
+    const issue = assignConfigValue(config, key, value, platform);
     if (issue !== undefined) {
       issues.push(issue);
     }
   }
   return { config, issues };
-}
-
-function resolveHomeDir(env: NodeJS.ProcessEnv): string {
-  const home = env['HOME']?.trim();
-  if (home) {
-    return home;
-  }
-  const userProfile = env['USERPROFILE']?.trim();
-  return userProfile || homedir();
 }
 
 function readConfigMtime(dir: string): number | undefined {
@@ -206,16 +182,19 @@ function readConfigMtime(dir: string): number | undefined {
   }
 }
 
-export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
-  const explicitDir = env['AGY_RTK_DATA_DIR']?.trim();
-  if (explicitDir) {
+export function resolveDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
+): string {
+  const explicitDir = resolveValidatedEnvDir(env, 'AGY_RTK_DATA_DIR', platform);
+  if (explicitDir !== undefined) {
     return explicitDir;
   }
-  const pluginData = env['PLUGIN_DATA']?.trim();
-  if (pluginData) {
+  const pluginData = resolveValidatedEnvDir(env, 'PLUGIN_DATA', platform);
+  if (pluginData !== undefined) {
     return pluginData;
   }
-  const home = resolveHomeDir(env);
+  const home = resolveHomeDir(env, platform);
   const candidates = SURFACE_DIRS.map((surface) =>
     path.join(home, '.gemini', surface, 'plugin_data', PLUGIN_NAME),
   );
@@ -231,80 +210,10 @@ export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
   return bestDir ?? path.join(home, '.gemini', SURFACE_DIRS[0], 'plugin_data', PLUGIN_NAME);
 }
 
-async function tryAcquireLockOnce(lockPath: string): Promise<boolean> {
-  try {
-    const handle = await open(lockPath, 'wx', 0o600);
-    try {
-      await handle.writeFile(`${process.pid}\n`, 'utf8');
-      await handle.close();
-      return true;
-    } catch (err) {
-      await handle.close().catch(() => undefined);
-      await unlinkIgnoringMissing(lockPath).catch(() => undefined);
-      throw err;
-    }
-  } catch (err) {
-    if (getErrorCode(err) === 'EEXIST') {
-      return false;
-    }
-    throw err;
-  }
-}
-
-async function waitOrEvictLock(lockPath: string, deadline: number): Promise<void> {
-  try {
-    const st = await stat(lockPath);
-    if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-      await unlinkIgnoringMissing(lockPath);
-      return;
-    }
-  } catch (err) {
-    if (getErrorCode(err) === 'ENOENT') {
-      return;
-    }
-    throw err;
-  }
-
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    throw new Error(`Timed out acquiring lock: ${lockPath}`);
-  }
-  const jitter =
-    LOCK_BACKOFF_MIN_MS +
-    Math.floor(Math.random() * (LOCK_BACKOFF_MAX_MS - LOCK_BACKOFF_MIN_MS + 1));
-  await sleep(Math.min(remaining, jitter));
-}
-
-export async function withFileLock<T>(lockPath: string, work: () => Promise<T>): Promise<T> {
-  await mkdir(path.dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  while (!(await tryAcquireLockOnce(lockPath))) {
-    await waitOrEvictLock(lockPath, deadline);
-  }
-  try {
-    return await work();
-  } finally {
-    await unlinkIgnoringMissing(lockPath);
-  }
-}
-
-export async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
-  const serialized = JSON.stringify(value, null, 2);
-  if (serialized === undefined) {
-    throw new TypeError('Value is not JSON-serializable');
-  }
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  try {
-    await writeFile(tmpPath, `${serialized}\n`, 'utf8');
-    await rename(tmpPath, filePath);
-  } catch (err) {
-    await unlinkIgnoringMissing(tmpPath).catch(() => undefined);
-    throw err;
-  }
-}
-
-export async function loadConfig(dataDir: string): Promise<ConfigParseResult> {
+export async function loadConfig(
+  dataDir: string,
+  platform: string = process.platform,
+): Promise<ConfigParseResult> {
   const configPath = path.join(dataDir, 'config.json');
   let rawText: string;
   try {
@@ -313,39 +222,55 @@ export async function loadConfig(dataDir: string): Promise<ConfigParseResult> {
     if (getErrorCode(err) === 'ENOENT') {
       return { config: { ...DEFAULT_CONFIG }, issues: [] };
     }
-    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to read config.json: ${formatErrorMessage(err)}`] };
+    return {
+      config: { ...DEFAULT_CONFIG },
+      issues: [`failed to read config.json: ${formatErrorMessage(err)}`],
+    };
   }
   try {
-    return parseConfig(JSON.parse(rawText));
+    return parseConfig(JSON.parse(rawText), platform);
   } catch (err) {
-    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to parse config.json: ${formatErrorMessage(err)}`] };
+    return {
+      config: { ...DEFAULT_CONFIG },
+      issues: [`failed to parse config.json: ${formatErrorMessage(err)}`],
+    };
   }
 }
 
-async function readSanitizedRawConfig(configPath: string): Promise<Record<string, unknown>> {
+type RawConfigReadResult =
+  | { readonly ok: true; readonly data: Record<string, unknown> }
+  | { readonly ok: false; readonly error: string };
+
+async function readSanitizedRawConfig(
+  configPath: string,
+  platform: string = process.platform,
+): Promise<RawConfigReadResult> {
   let rawText: string;
   try {
     rawText = await readFile(configPath, 'utf8');
-  } catch {
-    return {};
+  } catch (err) {
+    if (getErrorCode(err) === 'ENOENT') {
+      return { ok: true, data: {} };
+    }
+    return { ok: false, error: `failed to read config.json: ${formatErrorMessage(err)}` };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
-  } catch {
-    return {};
+  } catch (err) {
+    return { ok: false, error: `failed to parse config.json: ${formatErrorMessage(err)}` };
   }
   if (!isPlainObject(parsed)) {
-    return {};
+    return { ok: false, error: 'config root must be a JSON object' };
   }
   const clean: Record<string, unknown> = {};
   const scratch: MutableConfig = { ...DEFAULT_CONFIG };
   for (const [key, value] of Object.entries(parsed)) {
-    if (isConfigKey(key) && assignConfigValue(scratch, key, value) === undefined) {
+    if (isConfigKey(key) && assignConfigValue(scratch, key, value, platform) === undefined) {
       clean[key] = scratch[key];
     }
   }
-  return clean;
+  return { ok: true, data: clean };
 }
 
 type CoerceResult =
@@ -363,15 +288,15 @@ function coerceBooleanCli(key: BooleanConfigKey, rawValue: string): CoerceResult
   return { ok: false, error: `invalid value for ${key}: expected true or false` };
 }
 
-function coerceRtkBinCli(rawValue: string): CoerceResult {
+function coerceRtkBinCli(rawValue: string, platform: string = process.platform): CoerceResult {
   if (rawValue === '') {
     return { ok: true, value: '' };
   }
   const trimmed = rawValue.trim();
-  if (trimmed.length > 0 && path.isAbsolute(trimmed) && !trimmed.includes('\0')) {
+  if (trimmed !== '' && isValidRtkBin(trimmed, platform)) {
     return { ok: true, value: trimmed };
   }
-  return { ok: false, error: 'invalid value for rtk_bin: expected empty string or absolute path' };
+  return { ok: false, error: RTK_BIN_ERROR };
 }
 
 function coerceTimeoutCli(rawValue: string): CoerceResult {
@@ -387,19 +312,26 @@ function coerceTimeoutCli(rawValue: string): CoerceResult {
   return { ok: true, value: parsed };
 }
 
-function coerceCliValue(key: ConfigKey, rawValue: string): CoerceResult {
+function coerceCliValue(
+  key: ConfigKey,
+  rawValue: string,
+  platform: string = process.platform,
+): CoerceResult {
   if (isBooleanConfigKey(key)) {
     return coerceBooleanCli(key, rawValue);
   }
   if (key === 'awareness_level') {
     const trimmed = rawValue.trim();
     if (!isAwarenessLevel(trimmed)) {
-      return { ok: false, error: 'invalid value for awareness_level: expected default, high, or full' };
+      return {
+        ok: false,
+        error: 'invalid value for awareness_level: expected default, high, or full',
+      };
     }
     return { ok: true, value: trimmed };
   }
   if (key === 'rtk_bin') {
-    return coerceRtkBinCli(rawValue);
+    return coerceRtkBinCli(rawValue, platform);
   }
   return coerceTimeoutCli(rawValue);
 }
@@ -408,7 +340,11 @@ type SetValidationResult =
   | { readonly ok: true; readonly key: ConfigKey; readonly value: AgyRtkConfig[ConfigKey] }
   | { readonly ok: false; readonly error: string };
 
-function validateSetRequest(key?: string, rawValue?: string): SetValidationResult {
+function validateSetRequest(
+  key?: string,
+  rawValue?: string,
+  platform: string = process.platform,
+): SetValidationResult {
   if (key === undefined || !isConfigKey(key)) {
     return {
       ok: false,
@@ -418,7 +354,7 @@ function validateSetRequest(key?: string, rawValue?: string): SetValidationResul
   if (rawValue === undefined) {
     return { ok: false, error: `missing value for config key: ${key}` };
   }
-  const coerced = coerceCliValue(key, rawValue);
+  const coerced = coerceCliValue(key, rawValue, platform);
   return coerced.ok ? { ok: true, key, value: coerced.value } : coerced;
 }
 
@@ -433,8 +369,12 @@ function formatAllConfigText(config: AgyRtkConfig, issues: readonly string[]): s
   return lines.join('\n');
 }
 
-async function executeConfigGet(dataDir: string, key?: string): Promise<ConfigActionResult> {
-  const { config, issues } = await loadConfig(dataDir);
+async function executeConfigGet(
+  dataDir: string,
+  key?: string,
+  platform: string = process.platform,
+): Promise<ConfigActionResult> {
+  const { config, issues } = await loadConfig(dataDir, platform);
   if (key === undefined) {
     return { ok: true, text: formatAllConfigText(config, issues), config };
   }
@@ -448,26 +388,38 @@ async function executeConfigSet(
   dataDir: string,
   key?: string,
   rawValue?: string,
+  platform: string = process.platform,
 ): Promise<ConfigActionResult> {
-  const validated = validateSetRequest(key, rawValue);
+  const validated = validateSetRequest(key, rawValue, platform);
   if (!validated.ok) {
-    const { config } = await loadConfig(dataDir);
+    const { config } = await loadConfig(dataDir, platform);
     return { ok: false, text: validated.error, config };
   }
   const configPath = path.join(dataDir, 'config.json');
   const lockPath = path.join(dataDir, 'config.json.lock');
   return withFileLock(lockPath, async () => {
-    const next = await readSanitizedRawConfig(configPath);
-    next[validated.key] = validated.value;
-    await atomicWriteJson(configPath, next);
-    const { config } = parseConfig(next);
-    return { ok: true, text: `${validated.key} = ${JSON.stringify(config[validated.key])}`, config };
+    const existing = await readSanitizedRawConfig(configPath, platform);
+    if (!existing.ok) {
+      return { ok: false, text: existing.error, config: { ...DEFAULT_CONFIG } };
+    }
+    existing.data[validated.key] = validated.value;
+    await atomicWriteJson(configPath, existing.data);
+    const { config } = parseConfig(existing.data, platform);
+    return {
+      ok: true,
+      text: `${validated.key} = ${JSON.stringify(config[validated.key])}`,
+      config,
+    };
   });
 }
 
-async function executeConfigReset(dataDir: string, key?: string): Promise<ConfigActionResult> {
+async function executeConfigReset(
+  dataDir: string,
+  key?: string,
+  platform: string = process.platform,
+): Promise<ConfigActionResult> {
   if (key !== undefined && !isConfigKey(key)) {
-    const { config } = await loadConfig(dataDir);
+    const { config } = await loadConfig(dataDir, platform);
     return { ok: false, text: `unknown config key: ${key}`, config };
   }
   const configPath = path.join(dataDir, 'config.json');
@@ -477,10 +429,13 @@ async function executeConfigReset(dataDir: string, key?: string): Promise<Config
       await atomicWriteJson(configPath, {});
       return { ok: true, text: 'reset all config keys to defaults', config: { ...DEFAULT_CONFIG } };
     }
-    const next = await readSanitizedRawConfig(configPath);
-    delete next[key];
-    await atomicWriteJson(configPath, next);
-    const { config } = parseConfig(next);
+    const existing = await readSanitizedRawConfig(configPath, platform);
+    if (!existing.ok) {
+      return { ok: false, text: existing.error, config: { ...DEFAULT_CONFIG } };
+    }
+    delete existing.data[key];
+    await atomicWriteJson(configPath, existing.data);
+    const { config } = parseConfig(existing.data, platform);
     return { ok: true, text: `${key} = ${JSON.stringify(config[key])}`, config };
   });
 }
@@ -490,11 +445,15 @@ export async function executeConfigAction(
   action: 'get' | 'set' | 'reset',
   key?: string,
   rawValue?: string,
+  platform: string = process.platform,
 ): Promise<ConfigActionResult> {
   switch (action) {
-    case 'get': return executeConfigGet(dataDir, key);
-    case 'set': return executeConfigSet(dataDir, key, rawValue);
-    case 'reset': return executeConfigReset(dataDir, key);
+    case 'get':
+      return executeConfigGet(dataDir, key, platform);
+    case 'set':
+      return executeConfigSet(dataDir, key, rawValue, platform);
+    case 'reset':
+      return executeConfigReset(dataDir, key, platform);
   }
 }
 
@@ -523,7 +482,12 @@ function parseBinFlags(raw: Record<string, unknown>): BinFlags | null {
 
 function parseBinMeta(
   raw: Record<string, unknown>,
-): { readonly bin: string; readonly version: string; readonly mtimeMs: number; readonly size: number } | null {
+): {
+  readonly bin: string;
+  readonly version: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+} | null {
   const bin = raw['bin'];
   const version = raw['version'];
   const mtimeMs = raw['mtimeMs'];
@@ -552,29 +516,58 @@ function parseBinCapabilities(raw: unknown): RtkBinCapabilities | null {
   return { ...meta, ...flags };
 }
 
+function parseBinCacheEntries(raw: unknown): readonly RtkBinCapabilities[] {
+  if (!isPlainObject(raw) || raw['version'] !== BIN_CACHE_VERSION) {
+    return [];
+  }
+  const list = raw['entries'];
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  const parsed: RtkBinCapabilities[] = [];
+  for (const item of list) {
+    const caps = parseBinCapabilities(item);
+    if (caps !== null) {
+      parsed.push(caps);
+    }
+  }
+  return parsed;
+}
+
+async function readBinCacheEntries(dataDir: string): Promise<readonly RtkBinCapabilities[]> {
+  try {
+    const rawText = await readFile(path.join(dataDir, 'bin-cache.json'), 'utf8');
+    return parseBinCacheEntries(JSON.parse(rawText));
+  } catch {
+    return [];
+  }
+}
+
 export async function readBinCache(
   dataDir: string,
   bin: string,
   statInfo: { readonly mtimeMs: number; readonly size: number },
 ): Promise<RtkBinCapabilities | null> {
-  try {
-    const rawText = await readFile(path.join(dataDir, 'bin-cache.json'), 'utf8');
-    const parsed: unknown = JSON.parse(rawText);
-    const caps = parseBinCapabilities(parsed);
-    if (caps === null) {
-      return null;
+  const entries = await readBinCacheEntries(dataDir);
+  for (const caps of entries) {
+    if (caps.bin === bin && caps.mtimeMs === statInfo.mtimeMs && caps.size === statInfo.size) {
+      return caps;
     }
-    const matches =
-      caps.bin === bin && caps.mtimeMs === statInfo.mtimeMs && caps.size === statInfo.size;
-    return matches ? caps : null;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 export async function writeBinCache(dataDir: string, caps: RtkBinCapabilities): Promise<void> {
   try {
-    await atomicWriteJson(path.join(dataDir, 'bin-cache.json'), caps);
+    const existing = await readBinCacheEntries(dataDir);
+    const nextEntries = [caps, ...existing.filter((entry) => entry.bin !== caps.bin)].slice(
+      0,
+      MAX_BIN_CACHE_ENTRIES,
+    );
+    await atomicWriteJson(path.join(dataDir, 'bin-cache.json'), {
+      version: BIN_CACHE_VERSION,
+      entries: nextEntries,
+    });
   } catch {
     return;
   }

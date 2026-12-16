@@ -14,7 +14,6 @@ import {
 } from '../src/config';
 import {
   awarenessMessage,
-  handlePreToolUse,
   handleSessionStart,
   type InjectedSystemStep,
 } from '../src/hook';
@@ -821,7 +820,8 @@ describe('e2e node hook.mjs PreToolUse', () => {
       throw new Error('Expected CommandLine string');
     }
     const cacheDoc = asPlainObject(JSON.parse(await readFile(path.join(overrideDataDir, 'bin-cache.json'), 'utf8')));
-    expect(cacheDoc['bin']).toBe(overrideBin);
+    const cacheEntries = Array.isArray(cacheDoc['entries']) ? cacheDoc['entries'] : [];
+    expect(cacheEntries.some((item) => asPlainObject(item)['bin'] === overrideBin)).toBe(true);
     const overrideShell = await execSubprocess('/bin/sh', ['-c', overrideCmd], {
       env: { PATH: collisionPath },
       timeoutMs: 3000,

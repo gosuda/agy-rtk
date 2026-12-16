@@ -1,15 +1,110 @@
 // src/hook.ts
 import { realpathSync as realpathSync2 } from "node:fs";
-import * as path3 from "node:path";
+import * as path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/config.ts
-import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
+import * as path2 from "node:path";
+
+// src/shared.ts
+import { randomBytes } from "node:crypto";
+import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 var PLUGIN_NAME = "agy-rtk";
+var SURFACE_DIRS = ["antigravity-cli", "antigravity", "antigravity-ide"];
+function isPlainObject(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function getErrorCode(err) {
+  if (typeof err !== "object" || err === null || !("code" in err)) {
+    return;
+  }
+  return typeof err.code === "string" ? err.code : undefined;
+}
+function formatErrorMessage(err) {
+  return Error.isError(err) ? err.message : String(err);
+}
+function getEnvValue(env, name, platform = process.platform) {
+  const direct = env[name];
+  if (direct !== undefined || platform !== "win32") {
+    return direct;
+  }
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) {
+      return env[key];
+    }
+  }
+  return;
+}
+function isNulFreeAbsolutePath(value, platform = process.platform) {
+  if (value === "" || value.includes("\x00")) {
+    return false;
+  }
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  return pathMod.isAbsolute(value);
+}
+function resolveValidatedEnvDir(env, name, platform = process.platform) {
+  const raw = getEnvValue(env, name, platform);
+  if (raw === undefined) {
+    return;
+  }
+  const trimmed = raw.trim();
+  return isNulFreeAbsolutePath(trimmed, platform) ? trimmed : undefined;
+}
+function resolveHomeDir(env, platform = process.platform) {
+  const home = resolveValidatedEnvDir(env, "HOME", platform);
+  if (home !== undefined) {
+    return home;
+  }
+  const userProfile = resolveValidatedEnvDir(env, "USERPROFILE", platform);
+  return userProfile ?? homedir();
+}
+function isValidRtkBasename(filePath, platform = process.platform) {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const base = pathMod.basename(filePath);
+  if (platform === "win32") {
+    const lower = base.toLowerCase();
+    return lower === "rtk.exe" || lower === "rtk.com";
+  }
+  return base === "rtk";
+}
+async function unlinkIgnoringMissing(filePath) {
+  try {
+    await unlink(filePath);
+  } catch (err) {
+    if (getErrorCode(err) !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+async function atomicWriteJson(filePath, value) {
+  const serialized = JSON.stringify(value, null, 2);
+  if (serialized === undefined) {
+    throw new TypeError("Value is not JSON-serializable");
+  }
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 448 });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  try {
+    await writeFile(tmpPath, `${serialized}
+`, { encoding: "utf8", mode: 384, flag: "wx" });
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlinkIgnoringMissing(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+
+// src/config.ts
 var CONFIG_KEYS = Object.freeze([
   "rewrite_enabled",
   "session_health",
@@ -35,34 +130,11 @@ var BOOLEAN_KEY_SET = new Set([
   "session_awareness",
   "off_path_shim"
 ]);
-var SURFACE_DIRS = ["antigravity-cli", "antigravity", "antigravity-ide"];
 var MIN_HOOK_TIMEOUT_MS = 200;
 var MAX_HOOK_TIMEOUT_MS = 9000;
-function isPlainObject(value) {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-function getErrorCode(err) {
-  if (typeof err !== "object" || err === null || !("code" in err)) {
-    return;
-  }
-  return typeof err.code === "string" ? err.code : undefined;
-}
-function formatErrorMessage(err) {
-  return err instanceof Error ? err.message : String(err);
-}
-async function unlinkIgnoringMissing(filePath) {
-  try {
-    await unlink(filePath);
-  } catch (err) {
-    if (getErrorCode(err) !== "ENOENT") {
-      throw err;
-    }
-  }
-}
+var BIN_CACHE_VERSION = 2;
+var MAX_BIN_CACHE_ENTRIES = 8;
+var RTK_BIN_ERROR = "invalid value for rtk_bin: expected empty string or absolute path to an executable named rtk";
 function isConfigKey(key) {
   return CONFIG_KEY_SET.has(key);
 }
@@ -72,16 +144,19 @@ function isBooleanConfigKey(key) {
 function isAwarenessLevel(value) {
   return value === "default" || value === "high" || value === "full";
 }
-function isValidRtkBin(value) {
-  if (typeof value !== "string" || value.includes("\x00")) {
+function isValidRtkBin(value, platform = process.platform) {
+  if (typeof value !== "string" || value !== value.trim()) {
     return false;
   }
-  return value === "" || value.trim().length > 0 && path.isAbsolute(value);
+  if (value === "") {
+    return true;
+  }
+  return isNulFreeAbsolutePath(value, platform) && isValidRtkBasename(value, platform);
 }
 function isValidHookTimeout(value) {
   return typeof value === "number" && Number.isInteger(value) && value >= MIN_HOOK_TIMEOUT_MS && value <= MAX_HOOK_TIMEOUT_MS;
 }
-function assignConfigValue(target, key, value) {
+function assignConfigValue(target, key, value, platform = process.platform) {
   if (isBooleanConfigKey(key)) {
     if (typeof value !== "boolean") {
       return `invalid value for ${key}: expected boolean`;
@@ -91,14 +166,14 @@ function assignConfigValue(target, key, value) {
   }
   if (key === "awareness_level") {
     if (!isAwarenessLevel(value)) {
-      return `invalid value for awareness_level: expected default, high, or full`;
+      return "invalid value for awareness_level: expected default, high, or full";
     }
     target.awareness_level = value;
     return;
   }
   if (key === "rtk_bin") {
-    if (!isValidRtkBin(value)) {
-      return `invalid value for rtk_bin: expected empty string or absolute path`;
+    if (!isValidRtkBin(value, platform)) {
+      return RTK_BIN_ERROR;
     }
     target.rtk_bin = value;
     return;
@@ -109,7 +184,7 @@ function assignConfigValue(target, key, value) {
   target.hook_timeout_ms = value;
   return;
 }
-function parseConfig(raw) {
+function parseConfig(raw, platform = process.platform) {
   if (raw === undefined) {
     return { config: { ...DEFAULT_CONFIG }, issues: [] };
   }
@@ -123,40 +198,32 @@ function parseConfig(raw) {
       issues.push(`unknown config key: ${key}`);
       continue;
     }
-    const issue = assignConfigValue(config, key, value);
+    const issue = assignConfigValue(config, key, value, platform);
     if (issue !== undefined) {
       issues.push(issue);
     }
   }
   return { config, issues };
 }
-function resolveHomeDir(env) {
-  const home = env["HOME"]?.trim();
-  if (home) {
-    return home;
-  }
-  const userProfile = env["USERPROFILE"]?.trim();
-  return userProfile || homedir();
-}
 function readConfigMtime(dir) {
   try {
-    const st = statSync(path.join(dir, "config.json"));
+    const st = statSync(path2.join(dir, "config.json"));
     return st.isFile() ? st.mtimeMs : undefined;
   } catch {
     return;
   }
 }
-function resolveDataDir(env = process.env) {
-  const explicitDir = env["AGY_RTK_DATA_DIR"]?.trim();
-  if (explicitDir) {
+function resolveDataDir(env = process.env, platform = process.platform) {
+  const explicitDir = resolveValidatedEnvDir(env, "AGY_RTK_DATA_DIR", platform);
+  if (explicitDir !== undefined) {
     return explicitDir;
   }
-  const pluginData = env["PLUGIN_DATA"]?.trim();
-  if (pluginData) {
+  const pluginData = resolveValidatedEnvDir(env, "PLUGIN_DATA", platform);
+  if (pluginData !== undefined) {
     return pluginData;
   }
-  const home = resolveHomeDir(env);
-  const candidates = SURFACE_DIRS.map((surface) => path.join(home, ".gemini", surface, "plugin_data", PLUGIN_NAME));
+  const home = resolveHomeDir(env, platform);
+  const candidates = SURFACE_DIRS.map((surface) => path2.join(home, ".gemini", surface, "plugin_data", PLUGIN_NAME));
   let bestDir;
   let bestMtime = Number.NEGATIVE_INFINITY;
   for (const dir of candidates) {
@@ -166,41 +233,29 @@ function resolveDataDir(env = process.env) {
       bestDir = dir;
     }
   }
-  return bestDir ?? path.join(home, ".gemini", SURFACE_DIRS[0], "plugin_data", PLUGIN_NAME);
+  return bestDir ?? path2.join(home, ".gemini", SURFACE_DIRS[0], "plugin_data", PLUGIN_NAME);
 }
-async function atomicWriteJson(filePath, value) {
-  const serialized = JSON.stringify(value, null, 2);
-  if (serialized === undefined) {
-    throw new TypeError("Value is not JSON-serializable");
-  }
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
-  try {
-    await writeFile(tmpPath, `${serialized}
-`, "utf8");
-    await rename(tmpPath, filePath);
-  } catch (err) {
-    await unlinkIgnoringMissing(tmpPath).catch(() => {
-      return;
-    });
-    throw err;
-  }
-}
-async function loadConfig(dataDir) {
-  const configPath = path.join(dataDir, "config.json");
+async function loadConfig(dataDir, platform = process.platform) {
+  const configPath = path2.join(dataDir, "config.json");
   let rawText;
   try {
-    rawText = await readFile(configPath, "utf8");
+    rawText = await readFile2(configPath, "utf8");
   } catch (err) {
     if (getErrorCode(err) === "ENOENT") {
       return { config: { ...DEFAULT_CONFIG }, issues: [] };
     }
-    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to read config.json: ${formatErrorMessage(err)}`] };
+    return {
+      config: { ...DEFAULT_CONFIG },
+      issues: [`failed to read config.json: ${formatErrorMessage(err)}`]
+    };
   }
   try {
-    return parseConfig(JSON.parse(rawText));
+    return parseConfig(JSON.parse(rawText), platform);
   } catch (err) {
-    return { config: { ...DEFAULT_CONFIG }, issues: [`failed to parse config.json: ${formatErrorMessage(err)}`] };
+    return {
+      config: { ...DEFAULT_CONFIG },
+      issues: [`failed to parse config.json: ${formatErrorMessage(err)}`]
+    };
   }
 }
 function parseBinFlags(raw) {
@@ -240,23 +295,48 @@ function parseBinCapabilities(raw) {
   }
   return { ...meta, ...flags };
 }
-async function readBinCache(dataDir, bin, statInfo) {
-  try {
-    const rawText = await readFile(path.join(dataDir, "bin-cache.json"), "utf8");
-    const parsed = JSON.parse(rawText);
-    const caps = parseBinCapabilities(parsed);
-    if (caps === null) {
-      return null;
-    }
-    const matches = caps.bin === bin && caps.mtimeMs === statInfo.mtimeMs && caps.size === statInfo.size;
-    return matches ? caps : null;
-  } catch {
-    return null;
+function parseBinCacheEntries(raw) {
+  if (!isPlainObject(raw) || raw["version"] !== BIN_CACHE_VERSION) {
+    return [];
   }
+  const list = raw["entries"];
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  const parsed = [];
+  for (const item of list) {
+    const caps = parseBinCapabilities(item);
+    if (caps !== null) {
+      parsed.push(caps);
+    }
+  }
+  return parsed;
+}
+async function readBinCacheEntries(dataDir) {
+  try {
+    const rawText = await readFile2(path2.join(dataDir, "bin-cache.json"), "utf8");
+    return parseBinCacheEntries(JSON.parse(rawText));
+  } catch {
+    return [];
+  }
+}
+async function readBinCache(dataDir, bin, statInfo) {
+  const entries = await readBinCacheEntries(dataDir);
+  for (const caps of entries) {
+    if (caps.bin === bin && caps.mtimeMs === statInfo.mtimeMs && caps.size === statInfo.size) {
+      return caps;
+    }
+  }
+  return null;
 }
 async function writeBinCache(dataDir, caps) {
   try {
-    await atomicWriteJson(path.join(dataDir, "bin-cache.json"), caps);
+    const existing = await readBinCacheEntries(dataDir);
+    const nextEntries = [caps, ...existing.filter((entry) => entry.bin !== caps.bin)].slice(0, MAX_BIN_CACHE_ENTRIES);
+    await atomicWriteJson(path2.join(dataDir, "bin-cache.json"), {
+      version: BIN_CACHE_VERSION,
+      entries: nextEntries
+    });
   } catch {
     return;
   }
@@ -265,9 +345,9 @@ async function writeBinCache(dataDir, caps) {
 // src/rtk.ts
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync as statSync2 } from "node:fs";
-import { stat as stat2 } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import * as path2 from "node:path";
+import * as path3 from "node:path";
 var DEFAULT_MAX_BUFFER = 2 * 1024 * 1024;
 var PROBE_TIMEOUT_CAP_MS = 3000;
 var PROXY_HEALTH_TIMEOUT_MS = 150;
@@ -298,7 +378,7 @@ function isPlainObject2(value) {
 function formatErrorMessage2(err) {
   return err instanceof Error ? err.message : String(err);
 }
-function getEnvValue(env, name, platform) {
+function getEnvValue2(env, name, platform) {
   const direct = env[name];
   if (direct !== undefined || platform !== "win32") {
     return direct;
@@ -315,7 +395,7 @@ function getExtensions(env, platform) {
   if (platform !== "win32") {
     return [""];
   }
-  const raw = getEnvValue(env, "PATHEXT", platform);
+  const raw = getEnvValue2(env, "PATHEXT", platform);
   const text = raw !== undefined && raw.trim() !== "" ? raw : WIN_DEFAULT_PATHEXT;
   const rawList = text.split(";").map((ext) => ext.trim()).filter((ext) => ext !== "");
   const baseList = rawList.length > 0 ? rawList : [".EXE", ".CMD", ".BAT", ".COM"];
@@ -332,7 +412,7 @@ function getExtensions(env, platform) {
   return expanded;
 }
 function getPathEntries(env, platform) {
-  const raw = getEnvValue(env, "PATH", platform);
+  const raw = getEnvValue2(env, "PATH", platform);
   if (raw === undefined || raw.trim() === "") {
     return [];
   }
@@ -354,7 +434,7 @@ function isExecutableFile(filePath, platform) {
 }
 function findExecutableInDir(dir, extensions, platform) {
   for (const ext of extensions) {
-    const candidate = path2.join(dir, `rtk${ext}`);
+    const candidate = path3.join(dir, `rtk${ext}`);
     if (isExecutableFile(candidate, platform)) {
       return candidate;
     }
@@ -364,9 +444,9 @@ function findExecutableInDir(dir, extensions, platform) {
 function normalizeFilePathForCompare(filePath, platform) {
   const trimmed = filePath.trim();
   if (platform === "win32") {
-    return path2.win32.normalize(trimmed).toLowerCase();
+    return path3.win32.normalize(trimmed).toLowerCase();
   }
-  return path2.posix.normalize(trimmed);
+  return path3.posix.normalize(trimmed);
 }
 function isSameBinaryPath(a, b, platform) {
   if (normalizeFilePathForCompare(a, platform) === normalizeFilePathForCompare(b, platform)) {
@@ -379,7 +459,7 @@ function isSameBinaryPath(a, b, platform) {
   }
 }
 function isValidOverrideCandidate(candidate, extensions, platform) {
-  const pathMod = platform === "win32" ? path2.win32 : path2.posix;
+  const pathMod = platform === "win32" ? path3.win32 : path3.posix;
   if (!pathMod.isAbsolute(candidate)) {
     return false;
   }
@@ -389,7 +469,7 @@ function isValidOverrideCandidate(candidate, extensions, platform) {
 }
 function resolveOverrideCandidate(env, config, extensions, firstPathMatch, platform) {
   const candidates = [
-    { source: "RTK_BIN", value: getEnvValue(env, "RTK_BIN", platform)?.trim() ?? "" },
+    { source: "RTK_BIN", value: getEnvValue2(env, "RTK_BIN", platform)?.trim() ?? "" },
     { source: "config.rtk_bin", value: config.rtk_bin.trim() }
   ];
   const rejections = [];
@@ -423,19 +503,19 @@ function findFirstPathBinary(pathEntries, extensions, platform) {
 }
 function collectFallbackDirs(env, platform) {
   const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || homedir2();
-  const dirs = [path2.join(home, ".cargo", "bin"), path2.join(home, ".local", "bin")];
+  const dirs = [path3.join(home, ".cargo", "bin"), path3.join(home, ".local", "bin")];
   if (platform !== "win32") {
     dirs.push(...POSIX_SYSTEM_BIN_DIRS);
     return dirs;
   }
-  const localApp = getEnvValue(env, "LOCALAPPDATA", platform)?.trim() ?? "";
+  const localApp = getEnvValue2(env, "LOCALAPPDATA", platform)?.trim() ?? "";
   if (localApp !== "") {
-    dirs.push(path2.join(localApp, "cargo", "bin"));
+    dirs.push(path3.join(localApp, "cargo", "bin"));
   }
   for (const varName of ["ProgramFiles", "ProgramFiles(x86)"]) {
-    const val = getEnvValue(env, varName, platform)?.trim() ?? "";
+    const val = getEnvValue2(env, varName, platform)?.trim() ?? "";
     if (val !== "") {
-      dirs.push(path2.join(val, "rtk"));
+      dirs.push(path3.join(val, "rtk"));
     }
   }
   return dirs;
@@ -559,7 +639,7 @@ async function ensureRtkCapabilities(dataDir, bin, timeoutMs) {
   let mtimeMs;
   let size;
   try {
-    const st = await stat2(bin);
+    const st = await stat(bin);
     if (!st.isFile()) {
       return null;
     }
@@ -610,7 +690,7 @@ function applyOffPathShim(rewritten, resolved, config, platform = process.platfo
   if (platform === "win32" || !config.off_path_shim) {
     return { ok: false, reason: "off-path-unshimmed" };
   }
-  const quotedDir = posixSingleQuote(path2.dirname(resolved.bin));
+  const quotedDir = posixSingleQuote(path3.dirname(resolved.bin));
   return { ok: true, command: `export PATH=${quotedDir}"\${PATH:+:$PATH}"; ${rewritten}` };
 }
 function stripBom(text) {
@@ -1107,7 +1187,7 @@ function isMainModule() {
     return false;
   }
   try {
-    return realpathSync2(fileURLToPath(import.meta.url)) === realpathSync2(path3.resolve(entry));
+    return realpathSync2(fileURLToPath(import.meta.url)) === realpathSync2(path4.resolve(entry));
   } catch {
     return false;
   }

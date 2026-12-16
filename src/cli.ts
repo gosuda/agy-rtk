@@ -6,11 +6,11 @@ import {
   CONFIG_KEYS,
   executeConfigAction,
   loadConfig,
-  PLUGIN_NAME,
   resolveDataDir,
   type AgyRtkConfig,
   type RtkBinCapabilities,
 } from './config';
+import { PLUGIN_NAME, PLUGIN_VERSION } from './shared';
 import {
   discoverMissedSavings,
   findAntigravityTranscripts,
@@ -33,7 +33,6 @@ export type CliResult = {
 
 export type ForwardStdioMode = 'capture' | 'inherit';
 
-const PLUGIN_VERSION = '0.1.0';
 const DEFAULT_DISCOVER_LIMIT = 20;
 
 const USAGE_TEXT = [
